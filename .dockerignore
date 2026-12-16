@@ -1,0 +1,15 @@
+node_modules
+dist
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.claude
+backups
+data
+tests
+*.log
+README.md
+agent_prd.md
+docker-compose.yml

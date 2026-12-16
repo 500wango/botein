@@ -1,18 +1,45 @@
 {
   "name": "botein",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.13.0" },
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "scripts": {
-    "predev": "node scripts/ensure-env.mjs",
-    "dev": "node --watch --env-file-if-exists=.env src/server.mjs",
-    "start": "node --env-file-if-exists=.env src/server.mjs",
-    "worker": "node --env-file-if-exists=.env scripts/worker.mjs",
-    "pg-migrate": "node --env-file-if-exists=.env scripts/pg-migrate.mjs",
-    "test": "node --test src/server.test.mjs",
-    "backup": "node --env-file-if-exists=.env scripts/backup.mjs",
-    "verify-backup": "node --env-file-if-exists=.env scripts/verify-backup.mjs",
-    "check": "for f in src/*.mjs public/*.js scripts/*.mjs; do node --check \"$f\" || exit 1; done"
+    "dev:server": "tsx watch --env-file-if-exists=.env server/index.ts",
+    "dev:web": "vite",
+    "build": "vite build && tsc --noEmit",
+    "start": "tsx --env-file-if-exists=.env server/index.ts",
+    "db:migrate": "tsx --env-file-if-exists=.env server/db/migrate.ts",
+    "auth:reset-owner": "tsx --env-file-if-exists=.env server/db/reset-owner.ts",
+    "db:recalibrate": "tsx --env-file-if-exists=.env server/db/recalibrate.ts",
+    "db:refresh-pitches": "tsx --env-file-if-exists=.env server/db/recalibrate.ts --refresh-pitches",
+    "check": "tsc --noEmit",
+    "test": "tsx --env-file-if-exists=.env --test tests/botein-v2.test.ts"
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "^2.1.7",
+    "cloakbrowser": "^0.7.3",
+    "imapflow": "^1.0.171",
+    "nodemailer": "^6.10.0",
+    "pg": "^8.13.3",
+    "playwright-core": "^1.65.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/node": "^22.13.5",
+    "@types/nodemailer": "^6.4.17",
+    "@types/pg": "^8.11.11",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.9",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
   }
 }

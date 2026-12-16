@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 660 180"
+     width="660"
+     height="180"
+     role="img"
+     aria-labelledby="botein-title botein-desc">
+
+  <title id="botein-title">Botein</title>
+  <desc id="botein-desc">
+    Botein logo featuring a sculpted lowercase b icon
+    and bold wordmark with capital B
+  </desc>
+
+  <defs>
+    <linearGradient
+      id="botein-swoosh"
+      x1="0"
+      y1="0"
+      x2="1"
+      y2=".75">
+      <stop offset="0" stop-color="#C0CAD5"/>
+      <stop offset=".48" stop-color="#667686"/>
+      <stop offset="1" stop-color="#111A24"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Abstract b icon -->
+  <g fill="#111820">
+    <!-- Upright stroke -->
+    <path d="
+      M18 149
+      V79
+      C18 39 38 15 76 6
+      V92
+      C45 100 28 120 18 149
+      Z
+    "/>
+
+    <!-- Upper right lobe -->
+    <path d="
+      M94 54
+      H135
+      C166 54 186 77 186 108
+      V121
+      C169 97 148 92 116 93
+      H94
+      Z
+    "/>
+  </g>
+
+  <!-- Silver gradient folded shape -->
+  <path
+    fill="url(#botein-swoosh)"
+    d="
+      M18 151
+      C33 113 59 91 98 91
+      H136
+      C165 91 186 113 186 138
+      C186 149 176 158 163 158
+      H18
+      C42 144 72 127 106 127
+      H151
+      C137 106 118 106 98 107
+      C65 109 40 125 18 151
+      Z
+    "
+  />
+
+  <!-- Botein wordmark -->
+  <text
+    x="223"
+    y="143"
+    fill="#111820"
+    font-family="Inter, 'Helvetica Neue', Arial, sans-serif"
+    font-size="130"
+    font-weight="700"
+    letter-spacing="-5"
+  >Botein</text>
+
+</svg>

@@ -1,21 +1,9 @@
 services:
-  searxng:
-    image: searxng/searxng:latest
-    container_name: botein-searxng
-    ports:
-      - "127.0.0.1:8888:8080"
-    volumes:
-      - ./search/settings.yml:/etc/searxng/settings.yml:ro
-    environment:
-      - SEARXNG_BASE_URL=http://127.0.0.1:8888/
-    restart: unless-stopped
-
   postgres:
     image: postgres:16-alpine
-    profiles: ["postgres"]
     container_name: botein-postgres
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5439}:5432"
     environment:
       - POSTGRES_DB=${POSTGRES_DB:-botein}
       - POSTGRES_USER=${POSTGRES_USER:-botein}
@@ -26,8 +14,45 @@ services:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-botein} -d ${POSTGRES_DB:-botein}"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 12
     restart: unless-stopped
+
+  searxng:
+    image: searxng/searxng:latest
+    container_name: botein-searxng
+    ports:
+      - "127.0.0.1:${SEARXNG_PORT:-8888}:8080"
+    volumes:
+      - ./search/settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      - SEARXNG_BASE_URL=http://searxng:8080/
+    restart: unless-stopped
+
+  botein:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: botein:2.0
+    container_name: botein-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - HOST=0.0.0.0
+      - PORT=3187
+      - DATABASE_URL=postgres://${POSTGRES_USER:-botein}:${POSTGRES_PASSWORD:-botein_dev_password}@postgres:5432/${POSTGRES_DB:-botein}
+      - SEARCH_BASE_URL=http://searxng:8080
+    ports:
+      - "${BOTEIN_BIND_ADDR:-127.0.0.1}:${BOTEIN_PORT:-3187}:3187"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
 volumes:
   botein_pgdata:
