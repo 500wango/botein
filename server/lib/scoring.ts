@@ -385,9 +385,10 @@ export async function recalculateBrandOpportunity(
 
   let totalScore = Math.min(100, icpScore + supplyScore + timingScore + reachScore);
 
-  // Category detection & Solution Card Matching
-  const detectedCats = new Set<string>(brand.product_categories);
-  for (const s of skus) if (s.category) detectedCats.add(s.category);
+  // Category detection & Solution Card Matching (ignore non-target ADJACENT_HOME_CARE SKUs so liquid brands aren't falsely marked as native pod lines)
+  const VALID_TARGET_CATS = new Set(['LAUNDRY_PODS', 'DISHWASHER_TABLETS', 'SCENT_BOOSTERS', 'LAUNDRY_SHEETS']);
+  const detectedCats = new Set<string>(brand.product_categories.filter((c) => VALID_TARGET_CATS.has(c)));
+  for (const s of skus) if (s.category && VALID_TARGET_CATS.has(s.category)) detectedCats.add(s.category);
   const recommendedCategories = detectedCats.size > 0
     ? [...detectedCats]
     : (brand.icp_segment === 'A2_ADJACENT' ? ['LAUNDRY_PODS', 'SCENT_BOOSTERS'] : ['LAUNDRY_PODS']);
@@ -492,7 +493,8 @@ async function upsertOpportunityRow(
     'SELECT id, status FROM opportunities WHERE workspace_id = $1 AND brand_id = $2',
     [workspaceId, brandId],
   );
-  const curStatus = existing.rows[0]?.status;
+  const curRow = existing.rows[0];
+  const curStatus = curRow?.status;
   // Preserve engaged sales pipeline stages unless explicitly disqualified
   const nextStatus =
     score.targetStatus === 'DISQUALIFIED'
@@ -500,6 +502,46 @@ async function upsertOpportunityRow(
       : curStatus && ENGAGED_STATUSES.has(curStatus)
         ? curStatus
         : score.targetStatus;
+
+  const breakdownJson = JSON.stringify({ factors: score.factors, matched_solution_code: score.matchedSolutionCode });
+
+  if (curRow) {
+    await pool.query(
+      `UPDATE opportunities SET
+        primary_category = $2,
+        recommended_categories = $3,
+        matched_solution_card_id = COALESCE($4, matched_solution_card_id),
+        total_score = $5,
+        icp_fit_score = $6,
+        supply_openness_score = $7,
+        timing_signal_score = $8,
+        reachability_score = $9,
+        score_breakdown = $10::jsonb,
+        why_now_summary = $11,
+        status = $12,
+        disqualify_reason = CASE WHEN $13 <> '' THEN $13 ELSE disqualify_reason END,
+        primary_source_attribution = COALESCE(NULLIF(primary_source_attribution,''), $14),
+        updated_at = NOW()
+      WHERE id = $1`,
+      [
+        curRow.id,
+        score.primaryCategory,
+        score.recommendedCategories,
+        score.matchedSolutionCardId,
+        score.totalScore,
+        score.icpFitScore,
+        score.supplyOpennessScore,
+        score.timingSignalScore,
+        score.reachabilityScore,
+        breakdownJson,
+        score.whyNowSummary,
+        nextStatus,
+        disqualifyReason,
+        score.primarySourceAttribution,
+      ],
+    );
+    return;
+  }
 
   await pool.query(
     `INSERT INTO opportunities (
@@ -534,7 +576,7 @@ async function upsertOpportunityRow(
       score.supplyOpennessScore,
       score.timingSignalScore,
       score.reachabilityScore,
-      JSON.stringify({ factors: score.factors, matched_solution_code: score.matchedSolutionCode }),
+      breakdownJson,
       score.whyNowSummary,
       nextStatus,
       disqualifyReason,

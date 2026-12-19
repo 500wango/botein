@@ -514,10 +514,10 @@ export function parseAisaTradeShipmentsResponse(payload: unknown): AisaTradeShip
     const importerObj = (row.importer || row.consignee || {}) as { name?: string; country?: string; id?: string };
     const exporterObj = (row.exporter || row.shipper || {}) as { name?: string; country?: string; id?: string };
     const consignee = String(importerObj.name || row.brand || '').trim();
-    const shipper = String(exporterObj.name || 'Overseas Detergent Manufacturer').trim();
+    const shipper = String(exporterObj.name || 'Unknown Overseas Shipper').trim();
     if (!consignee || consignee.length < 3) continue;
 
-    const hsRaw = Array.isArray(row.hs_codes) ? String(row.hs_codes[0] || '') : String(row.hs_code || '3402.90');
+    const hsRaw = Array.isArray(row.hs_codes) ? String(row.hs_codes[0] || '').trim() : String(row.hs_code || '').trim();
     const desc = String(row.description_full || row.description || row.product || '').trim();
     const teuNum = Number(row.teu ?? row.container_count ?? 1);
     const weightNum = Number(row.weight_kg ?? row.gross_weight_kg ?? NaN);
@@ -529,7 +529,7 @@ export function parseAisaTradeShipmentsResponse(payload: unknown): AisaTradeShip
       consignee,
       shipper,
       shipperCountry: String(exporterObj.country || 'CN').slice(0, 40),
-      hsCode: (hsRaw || '3402.90').slice(0, 30),
+      hsCode: hsRaw.slice(0, 30),
       productDesc: desc.slice(0, 500),
       teu: Number.isFinite(teuNum) && teuNum > 0 ? teuNum : 1,
       weightKg: Number.isFinite(weightNum) && weightNum > 0 ? weightNum : null,

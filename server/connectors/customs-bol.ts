@@ -5,6 +5,8 @@ import {
   classifyShipperType,
   detectCategoriesFromText,
   detectGiantParent,
+  doesCustomsConsigneeMatchBrand,
+  isHouseholdCleaningCustomsCargo,
   normalizeCompanyName,
   normalizeDomain,
   type SeniorityRole,
@@ -202,17 +204,19 @@ export async function ingestCustomsRows(
       continue;
     }
 
-    // Try matching existing brand via pg_trgm
-    const matchRes = await pool.query<{ id: string }>(
-      `SELECT id FROM brands
+    // Try matching existing brand via pg_trgm (guarded by strict consignee alignment to block cross-industry homonyms)
+    const matchRes = await pool.query<{ id: string; canonical_name: string; aliases: string[] }>(
+      `SELECT id, canonical_name, aliases FROM brands
        WHERE workspace_id = $1
          AND (normalized_name = $2 OR similarity(normalized_name, $2) >= 0.72 OR $3 = ANY(aliases))
        ORDER BY (normalized_name = $2) DESC, similarity(normalized_name, $2) DESC
-       LIMIT 1`,
+       LIMIT 3`,
       [workspaceId, normConsignee, group.rawName],
     );
 
-    let brandId = matchRes.rows[0]?.id;
+    let brandId = matchRes.rows.find((row) =>
+      doesCustomsConsigneeMatchBrand(group.rawName, row.canonical_name, row.aliases || []),
+    )?.id;
     const cats = detectCategoriesFromText(group.rows.map((x) => x.productDesc).join(' '));
 
     if (brandId) {
@@ -487,8 +491,8 @@ export async function probePublicCustomsIndex(
       if (aisaRes.reason === 'INSUFFICIENT_BALANCE') break;
       const relevant = aisaRes.rows.filter(
         (r) =>
-          /^340[125]/i.test(r.hsCode) ||
-          /detergent|laundry|soap|clean|dishwash|pod|pac|tablet|softener|sheet|household/i.test(r.productDesc),
+          doesCustomsConsigneeMatchBrand(r.consignee, brandName, aliases) &&
+          isHouseholdCleaningCustomsCargo(r.hsCode, r.productDesc, r.consignee),
       );
       if (relevant.length > 0) {
         const tradingRows = relevant.filter((x) => classifyShipperType(x.shipper) === 'TRADING_CO');
@@ -559,7 +563,9 @@ export async function probePublicCustomsIndex(
       for (const hit of hits) {
         if (!/importyeti\.com\/company\//i.test(hit.url)) continue;
         const snippet = `${hit.title} ${hit.content}`;
-        if (!/detergent|laundry|soap|clean|3401|3402|3405|pac|pod|tablet|cosmetic|household/i.test(snippet)) continue;
+        const iyCompanyTitle = hit.title.replace(/\s*[-|–—]\s*ImportYeti.*$/i, '').trim();
+        if (iyCompanyTitle && !doesCustomsConsigneeMatchBrand(iyCompanyTitle, brandName, aliases)) continue;
+        if (!isHouseholdCleaningCustomsCargo(snippet.match(/\b(340[125](?:\.\d{2})?)\b/)?.[1] || '', snippet, iyCompanyTitle)) continue;
 
         // Phase 2: When deepRender is requested and CloakBrowser is available, render the full company profile
         if (options.deepRender && isBrowserFetchEnabled()) {
@@ -772,10 +778,8 @@ export async function runCustomsPublicRadar(
         limit: 3,
       });
       if (shipRes.reason === 'INSUFFICIENT_BALANCE') break;
-      const relevantShips = (shipRes.ok ? shipRes.rows : []).filter(
-        (r) =>
-          /^340[125]/i.test(r.hsCode) ||
-          /detergent|laundry|dishwash|pod|pac|tablet|sheet|soap|clean/i.test(r.productDesc),
+      const relevantShips = (shipRes.ok ? shipRes.rows : []).filter((r) =>
+        isHouseholdCleaningCustomsCargo(r.hsCode, r.productDesc, r.consignee || comp.name),
       );
       if (relevantShips.length > 0) {
         usedAisaCustoms = true;
@@ -937,27 +941,8 @@ function isNonCleaningCustomsNoiseCompany(companyName: string, peerFactoryName =
   return false;
 }
 
-function isCleaningRelevantCustomsCargo(hsCode: string, desc: string): boolean {
-  const hs = String(hsCode || '').trim();
-  const d = String(desc || '').trim();
-  // Reject obvious industrial machinery / construction / food / outdoor / hardware cargo even if mixed LCL
-  if (
-    /\b(cold storage|roller shutter|air compressor|bucket elevator|auger feeder|heads weigher|labeling machine|glass cup|dome tent|kayak|iron door|aluminum door|window set|storage locker|non slip mat|refrigerator|oven drawer|macadamia nuts|dog treat|pet food|chicken|boneless)\b/i.test(
-      d,
-    ) &&
-    !/\b(detergent|laundry|dishwash|pod|pods|pac|pacs|pva|water[- ]soluble|washing capsule|scent booster)\b/i.test(d)
-  ) {
-    return false;
-  }
-  if (/^340[125]/i.test(hs)) return true;
-  if (
-    /\b(detergent|laundry|dishwash|washing\s+pod|laundry\s+pod|laundry\s+sheet|cleaning\s+pod|cleaning\s+tablet|scent\s+booster|fabric\s+softener|stain\s+remover|household\s+clean|surface\s+clean|dish\s+soap|liquid\s+soap|pva\s+film|water[- ]soluble\s+film|cleaning\s+capsule)\b/i.test(
-      d,
-    )
-  ) {
-    return true;
-  }
-  return false;
+function isCleaningRelevantCustomsCargo(hsCode: string, desc: string, consignee = ''): boolean {
+  return isHouseholdCleaningCustomsCargo(hsCode, desc, consignee);
 }
 
 /**

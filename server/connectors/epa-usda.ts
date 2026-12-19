@@ -1,6 +1,7 @@
 import type pg from 'pg';
 import type { ProductCategory } from '../config.ts';
 import {
+  detectCategoriesFromText,
   detectGiantParent,
   detectIndustrialCleaningEntity,
   detectSelfManufacturer,
@@ -54,14 +55,11 @@ async function discoverUsdaBioPreferredRows(): Promise<EpaRow[]> {
   return out;
 }
 
-function mapEpaCategories(rows: EpaRow[]): ProductCategory[] {
+export function mapEpaCategories(rows: Array<Pick<EpaRow, 'Name' | 'sectorType'>>): ProductCategory[] {
   const cats = new Set<ProductCategory>();
   for (const r of rows) {
-    const text = `${r.sectorType} ${r.Name}`.toLowerCase();
-    if (/dishwasher/i.test(text)) cats.add('DISHWASHER_TABLETS');
-    else if (/sheet/i.test(text)) cats.add('LAUNDRY_SHEETS');
-    else if (/booster|scent/i.test(text)) cats.add('SCENT_BOOSTERS');
-    else cats.add('LAUNDRY_PODS');
+    const detected = detectCategoriesFromText(`${r.Name || ''} ${r.sectorType || ''}`);
+    for (const c of detected) cats.add(c);
   }
   return [...cats];
 }
@@ -163,7 +161,7 @@ export async function runEpaRegistrySync(
         isDistributorBuyer ? 'supermarket private label household laundry' : 'laundry detergent cleaning',
       );
       const categories = mapEpaCategories(items);
-      const hasPodOrPac = items.some((i) => /\b(pod|pac|tablet|tab|sheet)\b/i.test(i.Name));
+      const hasPodOrPac = categories.length > 0 || items.some((i) => /\b(pod|pods|pac|pacs|tablet|tablets|tab|tabs|sheet|sheets|beads?|crystals?)\b/i.test(i.Name));
 
       let probed = null;
       if (links.domain) {
@@ -231,7 +229,7 @@ export async function runEpaRegistrySync(
         await upsertSku(pool, workspaceId, brandId, {
           channel: 'EPA_REGISTRY',
           externalSkuId: item.Id || item.Name,
-          category: mapEpaCategories([item])[0] || 'LAUNDRY_PODS',
+          category: mapEpaCategories([item])[0] || 'ADJACENT_HOME_CARE',
           title: item.Name,
           productUrl: epaDeepUrl,
           rawAttributes: { sector: item.sector, sectorType: item.sectorType, partnerSince: item.PartnerSince, upcs: item.UPCs },

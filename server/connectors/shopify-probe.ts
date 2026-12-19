@@ -258,7 +258,11 @@ export async function enrichBrandPublicReviewPain(
     for (const h of hits) {
       const txt = `${h.title} ${h.content}`.trim();
       if (!txt.toLowerCase().includes(clean.toLowerCase().split(' ')[0])) continue;
-      if (/(dissolve|undissolved|residue|gunk|slimy|burst|leak|popped|clump|stuck together|zipper|child lock|no scent|smells bad)/i.test(txt)) {
+      if (
+        /(didn'?t\s*dissolve|did\s*not\s*dissolve|not\s*dissolv|doesn'?t\s*dissolve|won'?t\s*dissolve|undissolved|residue|gunk|slimy|burst|leak|popped|clump|stuck\s+together|zipper|child\s+lock|no\s+scent|smells?\s+bad)/i.test(
+          txt,
+        )
+      ) {
         reviews.push({ rating: 2, text: txt, url: h.url });
       }
     }
@@ -284,6 +288,31 @@ export async function enrichBrandPublicReviewPain(
   } catch {
     return 0;
   }
+}
+
+const NON_TARGET_SKU_FORM_FACTOR_RE =
+  /\b(scent\s*oil|essential\s*oil|fragrance\s*oil|glass\s*dropper|dropper|wool\s*dryer\s*ball|dryer\s*balls?|liquid\s*(?:laundry\s*)?detergent|bio\s*laundry\s*detergent|hand\s*wash|delicate\s*wash|dish\s*soap|laundry\s*powder|enzyme\s*booster\s*powder|spray|mist|candle|diffuser|beaker|scoop|towel|brush|accessories?|accessory)\b/i;
+
+/**
+ * Strictly classify a storefront SKU by its title & product_type first,
+ * only consulting body_html when the title does NOT explicitly declare a non-target form factor
+ * (e.g. "Signature Scent Oil + Glass Dropper" mentioning "scent booster" in body copy).
+ */
+export function classifyStorefrontSkuCategories(
+  title: string,
+  productType = '',
+  bodyHtml = '',
+): ProductCategory[] {
+  const headerText = `${title || ''} ${productType || ''}`.trim();
+  const headerCats = detectCategoriesFromText(headerText);
+  if (headerCats.length > 0) return headerCats;
+
+  if (NON_TARGET_SKU_FORM_FACTOR_RE.test(headerText)) {
+    return [];
+  }
+
+  const bodySnippet = htmlToText(bodyHtml || '').slice(0, 500);
+  return detectCategoriesFromText(`${headerText} ${bodySnippet}`);
 }
 
 /**
@@ -581,8 +610,7 @@ export async function probeStorefrontDomain(
   ].join(' ');
 
   for (const prod of scopedProducts) {
-    const fullText = `${prod.title} ${prod.product_type || ''} ${htmlToText(prod.body_html || '').slice(0, 500)}`;
-    const cats = detectCategoriesFromText(fullText);
+    const cats = classifyStorefrontSkuCategories(prod.title, prod.product_type || '', prod.body_html || '');
     const variants = Array.isArray(prod.variants) ? prod.variants : [];
     const rawPrices = variants.map((v) => Number(v.price)).filter((n) => Number.isFinite(n) && n > 0);
     const rawMinPrice = rawPrices.length ? Math.min(...rawPrices) : null;
@@ -609,8 +637,8 @@ export async function probeStorefrontDomain(
     }
   }
 
-  // Fallback check on homepage/ld+json if `/products.json` was disabled
-  if (targetSkus.length === 0) {
+  // Fallback check on homepage/ld+json only if `/products.json` & WooCommerce returned no structured catalog
+  if (targetSkus.length === 0 && scopedProducts.length === 0) {
     const pageCats = detectCategoriesFromText(combinedCatalogText);
     for (const c of pageCats) detectedCats.add(c);
   }

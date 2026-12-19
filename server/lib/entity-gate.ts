@@ -933,10 +933,15 @@ export function detectCategoriesFromText(text: string): ProductCategory[] {
   ) {
     out.add('DISHWASHER_TABLETS');
   }
-  // Multi-language in-wash scent booster beads
+  // Multi-language in-wash scent booster beads (exclude essential/fragrance oils, droppers, dryer balls & scented liquid detergents)
+  const isNonBeadScentItem =
+    /\b(scent\s*oil|essential\s*oil|fragrance\s*oil|glass\s*dropper|dropper|wool\s*dryer\s*ball|dryer\s*balls?|liquid\s*(?:laundry\s*)?detergent|bio\s*laundry\s*detergent|room\s*spray|linen\s*spray|reed\s*diffuser|candle)\b/i.test(
+      t,
+    ) && !/\b(beads?|crystals?|granules?|pearls?|perlen|perles?|perle|perlas?|geurparels?|pere[lł]ki|doftp[aä]rlor|boncu[gğ]u|アロマジュエル|香りビーズ|향기\s*비즈)\b/i.test(t);
   if (
-    /\b(scent\s*boost(?:er|ers)?|laundry\s*(?:scent\s*)?beads?|in-?wash\s*(?:scent|fragrance)\s*(?:booster|beads?)|scent\s*crystals?|w[aä]scheparf[uü]m\s*perlen|perles?\s*de\s*parfum|perle\s*profumate|perlas?\s*de\s*perfume|geurparels?|pere[lł]ki\s*zapachowe|doftp[aä]rlor)\b/i.test(t) ||
-    /(?:koku\s*boncu[gğ]u|[cç]ama[sş][ıi]r\s*parf[uü]m|アロマジュエル|香りビーズ|향기부스터|향기\s*비즈)/i.test(t)
+    !isNonBeadScentItem &&
+    (/\b(scent\s*boost(?:er|ers)?|laundry\s*(?:scent\s*)?beads?|in-?wash\s*(?:scent|fragrance)\s*(?:booster|beads?)|scent\s*crystals?|w[aä]scheparf[uü]m\s*perlen|perles?\s*de\s*parfum|perle\s*profumate|perlas?\s*de\s*perfume|geurparels?|pere[lł]ki\s*zapachowe|doftp[aä]rlor)\b/i.test(t) ||
+      /(?:koku\s*boncu[gğ]u|[cç]ama[sş][ıi]r\s*parf[uü]m|アロマジュエル|香りビーズ|향기부스터|향기\s*비즈)/i.test(t))
   ) {
     out.add('SCENT_BOOSTERS');
   }
@@ -1008,11 +1013,14 @@ export interface ClusteredDefect {
   quotes: Array<{ quote: string; url: string; date?: string; rating?: number }>;
 }
 
+const POSITIVE_REVIEW_PRAISE_RE =
+  /\b(nothing\s+but\s+great\s+results?|works?\s+(?:great|amazing|wonderfully|well)|dissolves?\s+(?:easily|completely|well|fast|quickly|cleanly|great)|no\s+residue|zero\s+residue|never\s+(?:left|had)\s+(?:any\s+)?(?:residue|issues?|problems?))\b/i;
+
 const DEFECT_PATTERNS: Array<{ type: string; label: string; regex: RegExp; weight: number }> = [
   {
     type: 'DISSOLUTION_FAILURE',
     label: '冷水不溶 / 胶膜残留粘衣',
-    regex: /\b(didn'?t\s*dissolve|not\s*dissolv|doesn'?t\s*dissolve|undissolved|cold\s*water|plastic\s*residue|gunk|slimy\s*film|stuck\s*to\s*clothes|melted\s*blob|left\s*film)\b/i,
+    regex: /\b(didn'?t\s*dissolve|did\s*not\s*dissolve|not\s*dissolv(?:e|ing)|doesn'?t\s*dissolve|won'?t\s*dissolve|never\s*dissolves?|fail(?:ed|s)?\s*to\s*dissolve|undissolved|cold\s*water\b[^.!?]{0,50}\b(?:residue|film|gunk|blob|not\s*dissolv|didn'?t\s*dissolv|undissolved)|(?:residue|film|gunk|blob|not\s*dissolv|didn'?t\s*dissolv|undissolved)[^.!?]{0,50}\bcold\s*water|plastic\s*residue|gunk|slimy\s*film|stuck\s*to\s*clothes|melted\s*blob|left\s*(?:a\s*)?(?:sticky\s*|plastic\s*)?film)\b/i,
     weight: 24,
   },
   {
@@ -1042,7 +1050,9 @@ const DEFECT_PATTERNS: Array<{ type: string; label: string; regex: RegExp; weigh
 ];
 
 export function clusterReviewDefects(reviews: ReviewItem[]): ClusteredDefect[] {
-  const lowReviews = reviews.filter((r) => r.rating <= 3 && r.text && r.text.trim().length > 10);
+  const lowReviews = reviews.filter(
+    (r) => r.rating <= 3 && r.text && r.text.trim().length > 10 && !POSITIVE_REVIEW_PRAISE_RE.test(r.text),
+  );
   if (!lowReviews.length) return [];
   const sampleSize = reviews.length;
   const results: ClusteredDefect[] = [];
@@ -1286,15 +1296,133 @@ export async function upsertBrandEntity(
   };
 }
 
+const BENIGN_CONSIGNEE_EXTRA_TOKENS = new Set([
+  'the', 'of', 'and', 'for', 'home', 'care', 'clean', 'cleaning', 'laundry', 'soap', 'detergent',
+  'household', 'consumer', 'direct', 'retail', 'north', 'america', 'canada', 'uk', 'eu', 'europe',
+  'global', 'worldwide', 'distribution', 'distributors', 'supply', 'supplies', 'essentials',
+  'living', 'naturals', 'natural', 'organic', 'eco', 'works', 'brand', 'goods', 'solutions',
+]);
+
+const CUSTOMS_OFF_INDUSTRY_CARGO_RE =
+  /\b(dog\s*(?:cleansing|cleaning|grooming)?\s*(?:towels?|wipes?|shampoo|treats?|food)|pet\s*(?:wipes?|towels?|shampoo|food|treats?|grooming|care)|cat\s*(?:litter|food|treats?|wipes?)|animal\s*feed|blueberr(?:y|ies)|strawberr(?:y|ies)|raspberr(?:y|ies)|grapes?\b|fruit\s*jelly|fresh\s*fruit|avocados?|bananas?|mangoes?|chocolate|cookies?|macadamia\s*nuts?|chicken|boneless|seafood|coffee\s*beans?|led\s*display|playing\s*cards?|silicone\s*wristband|microfiber\s*(?:towel|suede|cloth)|huggies\s*wipes?|baby\s*wipes?|personal\s*deodorants?|aerosols?\s*un\s*number|cold\s*storage|roller\s*shutter|air\s*compressor|bucket\s*elevator|auger\s*feeder|heads\s*weigher|labeling\s*machine|glass\s*cup|dome\s*tent|kayak|iron\s*door|aluminum\s*door|window\s*set|storage\s*locker|non\s*slip\s*mat|refrigerator|oven\s*drawer)\b/i;
+
+const CUSTOMS_OFF_INDUSTRY_CONSIGNEE_RE =
+  /\b(dog|dogs|pet|pets|cat|cats|fruit|fruits|berry|berries|produce|farms?|foods?|bakery|beverage|meat|seafood|coffee|brewery|winery|auto|motors?|electronics|semiconductor|apparel|garment|furniture|construction|steel|solar|mining)\b/i;
+
+function normalizeConsigneeForBrandMatch(raw: string): string {
+  const stripped = String(raw || '')
+    .replace(/\bc\/o\b.*$/i, ' ')
+    .replace(/\bd\/?b\/?a\b/gi, ' ')
+    .replace(/\b(?:fba|amazon\s*fba|warehouse|fulfillment|logistics)\b/gi, ' ');
+  return normalizeCompanyName(stripped);
+}
+
+/**
+ * Strict consignee-to-brand alignment guard preventing cross-industry collisions
+ * (e.g. "DIRTY DOG LABS LLC C/O FBA" != "Dirty Labs"; "THE FRESH WAVE FRUIT LLC" != "Fresh Wave").
+ */
+export function doesCustomsConsigneeMatchBrand(
+  consigneeRaw: string,
+  brandName: string,
+  aliases: string[] = [],
+): boolean {
+  const normConsignee = normalizeConsigneeForBrandMatch(consigneeRaw);
+  if (!normConsignee || normConsignee.length < 3) return false;
+  const consigneeTokens = normConsignee.split(' ').filter((t) => t && t !== 'the');
+  if (consigneeTokens.length === 0) return false;
+  const consigneeCompact = consigneeTokens.join('');
+
+  const candidates = [...new Set([brandName, ...aliases].filter(Boolean))];
+  for (const cand of candidates) {
+    const normCand = normalizeConsigneeForBrandMatch(cand);
+    if (!normCand || normCand.length < 3) continue;
+    const candTokens = normCand.split(' ').filter((t) => t && t !== 'the');
+    if (candTokens.length === 0) continue;
+    const candCompact = candTokens.join('');
+
+    if (normConsignee === normCand || consigneeCompact === candCompact) return true;
+
+    const candSet = new Set(candTokens);
+    const consigneeSet = new Set(consigneeTokens);
+
+    // Every core token of the brand name must appear in the consignee
+    if (!candTokens.every((t) => consigneeSet.has(t))) continue;
+
+    // Any extra token introduced by the consignee must be a benign home-care/geo modifier,
+    // NEVER a distinguishing or off-industry word like "dog" or "fruit"
+    const extraTokens = consigneeTokens.filter((t) => !candSet.has(t));
+    if (extraTokens.every((t) => BENIGN_CONSIGNEE_EXTRA_TOKENS.has(t))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strict cargo relevance guard for household laundry/dishwashing customs bills of lading.
+ * Rejects pet wipes/towels, fresh produce/food, electronics, microfiber towels, personal deodorants, etc.,
+ * even when an upstream API returned a broad 3402 HS heading.
+ */
+export function isHouseholdCleaningCustomsCargo(
+  hsCode: string,
+  productDesc: string,
+  consigneeRaw = '',
+): boolean {
+  const hs = String(hsCode || '').trim();
+  const desc = String(productDesc || '').trim();
+  const consignee = String(consigneeRaw || '').trim();
+
+  const hasExplicitLaundryDishDesc =
+    /\b(detergent|laundry|dishwash(?:er|ing)?|washing\s+(?:pod|pods|capsule|capsules|powder|liquid|sheet|sheets)|laundry\s+(?:pod|pods|pac|pacs|sheet|sheets|soap|booster)|cleaning\s+(?:pod|pods|tablet|tablets|capsule|capsules)|scent\s*booster|fabric\s*softener|stain\s*remover|household\s+clean(?:er|ing)|surface\s+clean(?:er|ing)|dish\s*soap|liquid\s*soap|pva\s*film|water[- ]soluble\s*film)\b/i.test(
+      desc,
+    );
+
+  // Hard reject obvious off-industry consignees (e.g. "DIRTY DOG LABS", "THE FRESH WAVE FRUIT LLC")
+  if (consignee && CUSTOMS_OFF_INDUSTRY_CONSIGNEE_RE.test(consignee) && !hasExplicitLaundryDishDesc) {
+    return false;
+  }
+
+  // Hard reject off-industry cargo descriptions (pet cleansing towels, blueberries, LED display, fruit jelly, microfiber towels, etc.)
+  if (desc && CUSTOMS_OFF_INDUSTRY_CARGO_RE.test(desc) && !hasExplicitLaundryDishDesc) {
+    return false;
+  }
+
+  if (hasExplicitLaundryDishDesc) return true;
+
+  // Accept genuine non-empty 3401/3402/3405 HS codes only when description isn't off-industry or unrelated
+  if (/^340[125]/i.test(hs)) {
+    if (!desc) return true;
+    // Reject generic non-detergent cargo that happens to sit under 3402 (e.g. pet towels, car wash, cosmetics/wipes)
+    if (/\b(dog|pet|cat|towels?|wipes?|cosmetics?|deodorant|shampoo|conditioner|lotion|serum|makeup|toothpaste|mouthwash|car\s*wash|auto\s*wash|tire|wax|polish)\b/i.test(desc)) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
 async function linkCustomsByTrgm(pool: pg.Pool, workspaceId: string, brandId: string, normName: string) {
   if (!normName || normName.length < 4) return;
-  await pool.query(
-    `UPDATE customs_shipments
-     SET brand_id = $3
+  const brandMeta = await pool.query<{ canonical_name: string; aliases: string[] }>(
+    'SELECT canonical_name, aliases FROM brands WHERE id = $1 AND workspace_id = $2',
+    [brandId, workspaceId],
+  );
+  const canonical = brandMeta.rows[0]?.canonical_name || normName;
+  const aliases = brandMeta.rows[0]?.aliases || [];
+
+  const candidates = await pool.query<{ id: string; consignee_raw: string; hs_code: string; product_desc: string }>(
+    `SELECT id, consignee_raw, hs_code, product_desc
+     FROM customs_shipments
      WHERE workspace_id = $1 AND brand_id IS NULL
        AND (consignee_normalized = $2 OR similarity(consignee_normalized, $2) >= 0.72)`,
-    [workspaceId, normName, brandId],
+    [workspaceId, normName],
   );
+  for (const row of candidates.rows) {
+    if (!doesCustomsConsigneeMatchBrand(row.consignee_raw, canonical, aliases)) continue;
+    if (!isHouseholdCleaningCustomsCargo(row.hs_code, row.product_desc, row.consignee_raw)) continue;
+    await pool.query('UPDATE customs_shipments SET brand_id = $1 WHERE id = $2', [brandId, row.id]);
+  }
 }
 
 export async function upsertSku(

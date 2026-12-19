@@ -15,6 +15,8 @@ import {
   parseAisaVerifyEmailResponse,
 } from '../server/lib/aisa-gateway.ts';
 import { ingestCustomsRows, parseCustomsSpreadsheet, parseImportYetiCompanyPage } from '../server/connectors/customs-bol.ts';
+import { mapEpaCategories } from '../server/connectors/epa-usda.ts';
+import { classifyStorefrontSkuCategories } from '../server/connectors/shopify-probe.ts';
 import {
   clearBrowserRenderCache,
   detectBlockedOrThinHtml,
@@ -34,8 +36,10 @@ import {
   detectIndustrialCleaningEntity,
   detectSelfManufacturer,
   detectWholesaleBuyerEntity,
+  doesCustomsConsigneeMatchBrand,
   inferMarketCountry,
   isGarbageOrGenericBrandName,
+  isHouseholdCleaningCustomsCargo,
   parsePackCountAndUnitPrice,
   upsertBrandEntity,
   upsertContact,
@@ -2234,4 +2238,85 @@ test('22. Production hardening: secret key guard, security headers, team & passw
     await pool.query('DELETE FROM workspaces WHERE id = $1', [wsId]);
     await closePool();
   }
+});
+
+test('23. Strict category classification, review sentiment & customs consignee/cargo collision guards', () => {
+  // EPA liquid/scented detergents must NOT default to LAUNDRY_PODS or SCENT_BOOSTERS
+  assert.deepEqual(
+    mapEpaCategories([
+      { Name: 'Bio Laundry Detergent Free & Clear', sectorType: 'Laundry Products : Laundry Detergents' },
+      { Name: 'Bio Laundry Detergent Signature Scent', sectorType: 'Laundry Products : Laundry Detergents' },
+      { Name: 'Bio Laundry Detergent Murasaki Scent', sectorType: 'Laundry Products : Laundry Detergents' },
+      { Name: 'Zum Laundry Soap - Lavender', sectorType: 'Laundry Products : Laundry Detergents' },
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    mapEpaCategories([
+      { Name: 'Eco Laundry Detergent Pods 40ct', sectorType: 'Laundry Products : Laundry Detergents' },
+      { Name: 'Automatic Dishwasher Tablets', sectorType: 'Automatic Dishwasher Detergents' },
+    ]),
+    ['LAUNDRY_PODS', 'DISHWASHER_TABLETS'],
+  );
+
+  // Storefront scent oil / dropper accessories must NOT match SCENT_BOOSTERS even if body copy mentions "scent booster"
+  assert.deepEqual(
+    classifyStorefrontSkuCategories(
+      'Signature Scent Oil + Glass Dropper',
+      'Laundry Accessories',
+      '<p>Use our natural scent oil as a scent booster on wool dryer balls.</p>',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    classifyStorefrontSkuCategories('Lavender In-Wash Scent Booster Beads', 'Laundry Care', ''),
+    ['SCENT_BOOSTERS'],
+  );
+
+  // Positive Reddit/review comments mentioning "dissolve" + "cold water" must NOT trigger DISSOLUTION_FAILURE
+  assert.deepEqual(
+    clusterReviewDefects([
+      {
+        rating: 2,
+        text: "Dirty Labs? : r/laundry ... dissolve first and then cold water or whatever you normally wash with. Since I've discovered dirty labs, I've had nothing but great results!",
+      },
+      {
+        rating: 3,
+        text: 'Works great in cold water and dissolves completely with no residue.',
+      },
+    ]),
+    [],
+  );
+
+  // AIsa shipment parser must NOT fabricate 3402.90 when upstream hs_code is missing
+  const parsedNoHs = parseAisaTradeShipmentsResponse({
+    data: [
+      {
+        bill_of_lading: 'SHP999',
+        date: '2026-11-05',
+        description: 'DIRTY DOG LABS DOG CLEANSING TOWELS (3 ASSORTED SKUS)',
+        importer: { name: 'DIRTY DOG LABS LLC C/O FBA', country: 'US' },
+        exporter: { name: 'NINGBO RIWAY IMP. & EXP. CO., LTD.', country: 'CN' },
+      },
+    ],
+  });
+  assert.equal(parsedNoHs.length, 1);
+  assert.equal(parsedNoHs[0].hsCode, '');
+
+  // Consignee alignment blocks cross-industry homonyms ("DIRTY DOG LABS" != "Dirty Labs"; "THE FRESH WAVE FRUIT LLC" != "Fresh Wave")
+  assert.equal(doesCustomsConsigneeMatchBrand('DIRTY DOG LABS LLC C/O FBA', 'Dirty Labs'), false);
+  assert.equal(doesCustomsConsigneeMatchBrand('THE FRESH WAVE FRUIT LLC', 'Fresh Wave'), false);
+  assert.equal(doesCustomsConsigneeMatchBrand('DIRTY LABS INC.', 'Dirty Labs'), true);
+  assert.equal(doesCustomsConsigneeMatchBrand('DIRTY LABS LLC C/O FBA', 'Dirty Labs'), true);
+  assert.equal(doesCustomsConsigneeMatchBrand('DROPPS HOME CARE LLC', 'Dropps'), true);
+
+  // Cargo guard rejects pet wipes, produce, electronics & microfiber towels even if broad 3402 HS is present
+  assert.equal(
+    isHouseholdCleaningCustomsCargo('3402.90', 'DIRTY DOG LABS DOG CLEANSING TOWELS (3 ASSORTED SKUS)', 'DIRTY DOG LABS LLC C/O FBA'),
+    false,
+  );
+  assert.equal(isHouseholdCleaningCustomsCargo('3402.90', 'FRESH BLUEBERRIES ON PALLETS', 'THE FRESH WAVE FRUIT LLC'), false);
+  assert.equal(isHouseholdCleaningCustomsCargo('3402.90', 'LED DISPLAY', 'OBISHENG TRADE INC.'), false);
+  assert.equal(isHouseholdCleaningCustomsCargo('3402.90', 'MICROFIBER TOWEL', 'PURPOSEBUILT BRANDS'), false);
+  assert.equal(isHouseholdCleaningCustomsCargo('340250', 'LAUNDRY DETERGENT PODS 60CT', 'DROPPS INC'), true);
 });
