@@ -135,7 +135,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          PORT="${SSH_PORT:-22}"
+          # Trim accidental CR/LF pasted into GitHub Secrets (preserve any intentional characters inside password)
+          SSH_HOST="$(printf '%s' "${SSH_HOST}" | tr -d '\r\n' | xargs)"
+          SSH_USER="$(printf '%s' "${SSH_USER}" | tr -d '\r\n' | xargs)"
+          PORT="$(printf '%s' "${SSH_PORT:-22}" | tr -d '\r\n' | xargs)"
+          PORT="${PORT:-22}"
+          export SSHPASS="$(printf '%s' "${SSHPASS:-}" | sed -e 's/\r$//' | awk 'NR==1{printf "%s",$0}')"
           START_TS="$(date +%s)"
 
           # Short-lived Basic Auth header for private/public repo fetch (never written to remote .git/config)
@@ -161,7 +166,7 @@ jobs:
           if [ "${AUTH_MODE}" = "key" ]; then
             KEY_FILE="$(mktemp)"
             trap 'rm -f "${KEY_FILE}"' EXIT
-            printf '%s\n' "${SSH_PRIVATE_KEY}" > "${KEY_FILE}"
+            printf '%s\n' "${SSH_PRIVATE_KEY}" | tr -d '\r' > "${KEY_FILE}"
             chmod 600 "${KEY_FILE}"
             stream_script | ssh \
               "${SSH_COMMON_OPTS[@]}" \
@@ -174,7 +179,7 @@ jobs:
             stream_script | sshpass -e ssh \
               "${SSH_COMMON_OPTS[@]}" \
               -o PubkeyAuthentication=no \
-              -o PreferredAuthentications=password \
+              -o PreferredAuthentications=password,keyboard-interactive \
               "${SSH_USER}@${SSH_HOST}" \
               "${REMOTE_CMD}"
           fi
