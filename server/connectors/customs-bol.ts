@@ -132,10 +132,27 @@ function pickField(row: Record<string, unknown>, candidates: string[]): string {
 }
 
 function parseDateIso(raw: string): string | null {
-  if (!raw) return null;
-  const parsed = new Date(raw);
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+
+  // Handle Excel serial date numbers (e.g. 46310 -> 2026-10-15) emitted by SheetJS in UTC/XLSX
+  if (/^\d{5}(?:\.\d+)?$/.test(trimmed)) {
+    const serial = Number(trimmed);
+    if (Number.isFinite(serial) && serial >= 25569 && serial <= 73050) {
+      const utcMs = Math.round((serial - 25569) * 86_400_000);
+      const iso = new Date(utcMs).toISOString().slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+    }
+    return null;
+  }
+
+  const parsed = new Date(trimmed);
   if (Number.isFinite(parsed.getTime())) {
-    return parsed.toISOString().slice(0, 10);
+    const year = parsed.getUTCFullYear();
+    if (year >= 1970 && year <= 2100) {
+      const iso = parsed.toISOString().slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+    }
   }
   return null;
 }
