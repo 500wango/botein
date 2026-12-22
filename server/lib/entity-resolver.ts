@@ -1,4 +1,5 @@
 import { detectBlockedOrThinHtml, isBrowserFetchEnabled, safeBrowserRender } from './browser-fetch.ts';
+import { TtlLruCache } from './concurrency.ts';
 import { getCountryMarket } from './country-markets.ts';
 import {
   detectGiantOwnershipDisclosure,
@@ -60,12 +61,12 @@ const KNOWN_CORPORATE_DOMAINS: Record<string, string> = {
   'carrollclean': 'carrollclean.com',
   'wbm': 'wbminternational.com',
   'meliora': 'meliorameansbetter.com',
-  'attitude': 'attitudeliving.com',
+  'attitude living': 'attitudeliving.com',
   'tru earth': 'tru.earth',
   'kind laundry': 'kindlaundry.com',
   'grab green': 'grabgreenhome.com',
-  'the unscented': 'unscentedco.com',
-  'unscented': 'unscentedco.com',
+  'the unscented company': 'unscentedco.com',
+  'unscented company': 'unscentedco.com',
   'nellie': 'nelliesclean.com',
   'pacha soap': 'pachasoap.com',
   'nature clean': 'natureclean.ca',
@@ -96,9 +97,10 @@ const EU_MARKET_SET = new Set([
   'SE', 'NO', 'DK', 'FI', 'IS', 'EE', 'LV', 'LT', 'GR', 'CY', 'MT', 'SM', 'AD', 'VA',
   'PL', 'CZ', 'SK', 'HU', 'RO', 'BG', 'HR', 'SI', 'RS', 'BA', 'ME', 'MK', 'AL', 'UA', 'MD',
 ]);
+const ANZ_MARKET_SET = new Set(['AU', 'NZ']);
 
 const VERIFY_CACHE_TTL_MS = 15 * 60_000;
-const verifyCache = new Map<string, { ts: number; verdict: WebsiteVerificationVerdict }>();
+const verifyCache = new TtlLruCache<string, WebsiteVerificationVerdict>(300, VERIFY_CACHE_TTL_MS);
 
 function lookupKnownCorporateDomain(normName: string): string {
   for (const [key, mapped] of Object.entries(KNOWN_CORPORATE_DOMAINS)) {
@@ -106,7 +108,7 @@ function lookupKnownCorporateDomain(normName: string): string {
     const exactOrLeading =
       normName === key ||
       new RegExp(`^${escaped}(?:\\s|$)`, 'i').test(normName) ||
-      (key.length >= 6 && new RegExp(`\\b${escaped}\\b`, 'i').test(normName));
+      (key.length >= 8 && new RegExp(`\\b${escaped}\\b`, 'i').test(normName));
     if (exactOrLeading) return mapped;
   }
   return '';
@@ -147,24 +149,24 @@ export function evaluateWebsiteContentMatch(input: {
     return { verified: false, disposition: 'HARD_REJECT', finalDomain, finalUrl: input.finalUrl, reason: 'REDIRECTED_TO_DIRECTORY' };
   }
 
-  // Country ccTLD consistency check (reject unrelated cross-region ccTLD such as .com.br for SE/TR or .co.jp for NO)
   const expectedCc = (input.expectedCountryCode || '').toUpperCase().trim();
   const finalCc = inferCountryFromCcTld(finalDomain);
   if (expectedCc && expectedCc !== 'US' && finalCc && finalCc !== expectedCc && !finalDomain.endsWith('.eu')) {
     const bothEu = EU_MARKET_SET.has(expectedCc) && EU_MARKET_SET.has(finalCc);
-    if (!bothEu) {
+    const bothAnz = ANZ_MARKET_SET.has(expectedCc) && ANZ_MARKET_SET.has(finalCc);
+    if (!bothEu && !bothAnz) {
       return { verified: false, disposition: 'HARD_REJECT', finalDomain, finalUrl: input.finalUrl, reason: `COUNTRY_MISMATCH:${finalCc}!=${expectedCc}` };
     }
   }
 
-  const blockedCheck = detectBlockedOrThinHtml(input.status, input.html);
+  const plainText = (input.text || htmlToText(input.html)).slice(0, 12_000);
+  const blockedCheck = detectBlockedOrThinHtml(input.status, input.html, plainText);
   if (blockedCheck.reason === 'WAF_CHALLENGE') {
     return { verified: false, disposition: 'SOFT_UNREACHABLE', finalDomain, finalUrl: input.finalUrl, reason: 'WAF_CHALLENGE_UNVERIFIED' };
   }
 
   const meta = extractHtmlMetadata(input.html);
   const titleAndDesc = `${meta.title} ${meta.siteName} ${meta.description}`.trim();
-  const plainText = (input.text || htmlToText(input.html)).slice(0, 12_000);
   const fullHaystack = `${titleAndDesc} ${plainText}`;
 
   if (plainText.length < 40 && titleAndDesc.length < 10) {
@@ -174,19 +176,18 @@ export function evaluateWebsiteContentMatch(input: {
     return { verified: false, disposition: 'HARD_REJECT', finalDomain, finalUrl: input.finalUrl, reason: 'PARKED_OR_PLACEHOLDER' };
   }
 
-  // Industry / category relevance gate (mandatory — prevents printing/photography/SaaS/apparel homonyms)
   const hasCoreIndustry = CORE_CLEANING_INDUSTRY_RE.test(fullHaystack);
   const hasDistIndustry = Boolean(input.allowDistributorContext && DISTRIBUTOR_INDUSTRY_RE.test(fullHaystack));
   const titleLooksOffIndustry = OFF_INDUSTRY_DOMAIN_OR_NAME_RE.test(`${titleAndDesc} ${finalDomain.replace(/[.-]/g, ' ')}`);
 
   if (!hasCoreIndustry && !hasDistIndustry) {
-    return { verified: false, disposition: 'SOFT_UNREACHABLE', finalDomain, finalUrl: input.finalUrl, reason: 'NO_INDUSTRY_RELEVANCE' };
+    const disp = plainText.length < 280 ? 'SOFT_UNREACHABLE' : 'HARD_REJECT';
+    return { verified: false, disposition: disp, finalDomain, finalUrl: input.finalUrl, reason: 'NO_INDUSTRY_RELEVANCE' };
   }
-  if (titleLooksOffIndustry && !CORE_CLEANING_INDUSTRY_RE.test(titleAndDesc) && !/\b(laundry|detergent|dishwasher|soap|cleaner|cleaning)\b/i.test(plainText.slice(0, 3000))) {
+  if (titleLooksOffIndustry && !CORE_CLEANING_INDUSTRY_RE.test(titleAndDesc) && !CORE_CLEANING_INDUSTRY_RE.test(plainText.slice(0, 3000))) {
     return { verified: false, disposition: 'HARD_REJECT', finalDomain, finalUrl: input.finalUrl, reason: 'OFF_INDUSTRY_TITLE' };
   }
 
-  // Brand identity match gate (title / siteName / finalDomain stem / top visible body must reference brand)
   const cleanBrand = input.brandName.trim();
   const normBrand = normalizeCompanyName(cleanBrand);
   const compactBrand = normBrand.replace(/\s+/g, '');
@@ -195,6 +196,7 @@ export function evaluateWebsiteContentMatch(input: {
   const matchTokens = brandTokens.length > 0 ? brandTokens : allTokens;
 
   const domainStem = finalDomain.split('.')[0].replace(/[^a-z0-9]/g, '');
+  const domainStemIsGeneric = GENERIC_NON_UNIQUE_TERMS.has(domainStem);
   const headerLower = `${titleAndDesc} ${finalDomain}`.toLowerCase();
   const headerCompact = headerLower.replace(/[^a-z0-9]/g, '');
   const topBodyLower = plainText.slice(0, 2500).toLowerCase();
@@ -206,15 +208,19 @@ export function evaluateWebsiteContentMatch(input: {
       headerLower.replace(/\s+/g, '').includes(rawCore) ||
       topBodyLower.replace(/\s+/g, '').includes(rawCore);
   }
-  if (!brandMatched && compactBrand.length >= 3) {
+  if (!brandMatched && compactBrand.length >= 4 && !GENERIC_NON_UNIQUE_TERMS.has(compactBrand)) {
     brandMatched =
-      domainStem.includes(compactBrand) ||
-      compactBrand.includes(domainStem.length >= 4 ? domainStem : '____') ||
+      (!domainStemIsGeneric && domainStem.includes(compactBrand)) ||
+      (!domainStemIsGeneric && domainStem.length >= 4 && compactBrand.includes(domainStem)) ||
       headerCompact.includes(compactBrand);
   }
   if (!brandMatched && matchTokens.length > 0) {
-    const headerHits = matchTokens.filter((t) => headerLower.includes(t)).length;
-    const bodyHits = matchTokens.filter((t) => topBodyLower.includes(t)).length;
+    const hasWord = (hay: string, tok: string) =>
+      tok.length >= 4
+        ? hay.includes(tok)
+        : new RegExp(`(?:^|[^a-z0-9])${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9])`, 'i').test(hay);
+    const headerHits = matchTokens.filter((t) => hasWord(headerLower, t)).length;
+    const bodyHits = matchTokens.filter((t) => hasWord(topBodyLower, t)).length;
     brandMatched =
       headerHits >= Math.min(2, matchTokens.length) ||
       (matchTokens.length === 1 && headerHits === 1) ||
@@ -257,9 +263,7 @@ export async function verifyCandidateWebsite(
   const cacheKey = `${normBrand}::${cleanDom}::${(options.expectedCountryCode || '').toUpperCase()}::${options.allowDistributorContext ? '1' : '0'}`;
   if (!options.bypassCache) {
     const cached = verifyCache.get(cacheKey);
-    if (cached && Date.now() - cached.ts < VERIFY_CACHE_TTL_MS) {
-      return cached.verdict;
-    }
+    if (cached) return cached;
   }
 
   const url = `https://${cleanDom}`;
@@ -278,7 +282,7 @@ export async function verifyCandidateWebsite(
     status = 0;
   }
 
-  const l1Check = detectBlockedOrThinHtml(status, html);
+  const l1Check = detectBlockedOrThinHtml(status, html, text);
   if (l1Check.shouldFallback && isBrowserFetchEnabled()) {
     const rendered = await safeBrowserRender(url, {
       waitUntil: 'domcontentloaded',
@@ -304,17 +308,11 @@ export async function verifyCandidateWebsite(
     allowDistributorContext: options.allowDistributorContext,
   });
 
-  const storedVerdict: WebsiteVerificationVerdict = {
-    ...verdict,
-    html: html.slice(0, 120_000),
-    text: text.slice(0, 30_000),
-  };
+  const storedVerdict: WebsiteVerificationVerdict = verdict.verified
+    ? { ...verdict, html: html.slice(0, 80_000), text: text.slice(0, 24_000) }
+    : verdict;
 
-  if (verifyCache.size >= 400) {
-    const oldest = verifyCache.keys().next().value;
-    if (oldest) verifyCache.delete(oldest);
-  }
-  verifyCache.set(cacheKey, { ts: Date.now(), verdict: storedVerdict });
+  verifyCache.set(cacheKey, storedVerdict, VERIFY_CACHE_TTL_MS);
   return storedVerdict;
 }
 
@@ -401,80 +399,77 @@ export async function resolveEntityWebsiteAndLinkedin(
       }
     };
 
-    if (!preferCountrySearch) {
-      const cb = await resolveViaClearbitSuggest(cleanName, norm, market?.code);
-      if (cb) pushCand(cb);
-    }
+    const ctxQuery = market ? `${market.localSearchContext}` : extraContext;
+    const [cbResult, searchHits] = await Promise.all([
+      !preferCountrySearch ? resolveViaClearbitSuggest(cleanName, norm, market?.code) : Promise.resolve(''),
+      searchSearxng(`"${cleanName}" ${ctxQuery}`, 8).catch(() => []),
+    ]);
+    if (cbResult) pushCand(cbResult);
 
-    try {
-      const ctxQuery = market ? `${market.localSearchContext}` : extraContext;
-      const query = `"${cleanName}" ${ctxQuery}`;
-      const hits = await searchSearxng(query, 8);
-      const nameTokens = norm.split(' ').filter((w) => w.length >= 3);
-
-      const ccMatched: string[] = [];
-      const genericMatched: string[] = [];
-      for (const hit of hits) {
-        let host = '';
-        try {
-          host = new URL(hit.url).hostname.toLowerCase().replace(/^www\./, '');
-        } catch {
-          continue;
-        }
-        const cleanDom = normalizeDomain(host);
-        if (!cleanDom || isNonBrandDirectoryHost(cleanDom)) continue;
-
-        const haystack = `${cleanDom} ${hit.title} ${hit.content}`.toLowerCase();
-        if (OFF_INDUSTRY_DOMAIN_OR_NAME_RE.test(haystack) || /(photography|homeswap|seo|saas|software|analytics)/i.test(cleanDom)) {
-          continue;
-        }
-        const hostStem = cleanDom.split('.')[0].replace(/[^a-z0-9]/g, '');
-        const tokenHits = nameTokens.filter((tok) => haystack.includes(tok)).length;
-        const hostMatchesName =
-          nameTokens.some((tok) => hostStem.includes(tok)) ||
-          (norm.replace(/\s+/g, '').length >= 4 && hostStem.includes(norm.replace(/\s+/g, '').slice(0, 6)));
-        const domainRelevant =
-          CORE_CLEANING_INDUSTRY_RE.test(haystack) ||
-          (allowDistributorContext && DISTRIBUTOR_INDUSTRY_RE.test(haystack));
-
-        if (domainRelevant && hostMatchesName && (tokenHits > 0 || /[^\x00-\x7F]/.test(cleanName))) {
-          const candCcTld = inferCountryFromCcTld(cleanDom);
-          if (market && candCcTld && candCcTld !== market.code && !cleanDom.endsWith('.eu')) {
-            const bothEu = EU_MARKET_SET.has(market.code) && EU_MARKET_SET.has(candCcTld);
-            if (!bothEu) continue;
-          }
-          const matchesCcTld = market?.ccTlds.some((tld) => cleanDom.endsWith(tld)) ?? false;
-          if (matchesCcTld) ccMatched.push(cleanDom);
-          else genericMatched.push(cleanDom);
-        }
+    const nameTokens = norm.split(' ').filter((w) => w.length >= 3);
+    const ccMatched: string[] = [];
+    const genericMatched: string[] = [];
+    for (const hit of searchHits) {
+      let host = '';
+      try {
+        host = new URL(hit.url).hostname.toLowerCase().replace(/^www\./, '');
+      } catch {
+        continue;
       }
-      for (const d of [...ccMatched, ...genericMatched]) pushCand(d);
-    } catch {
-      // SearXNG lookup best-effort
+      const cleanDom = normalizeDomain(host);
+      if (!cleanDom || isNonBrandDirectoryHost(cleanDom)) continue;
+
+      const haystack = `${cleanDom} ${hit.title} ${hit.content}`.toLowerCase();
+      if (OFF_INDUSTRY_DOMAIN_OR_NAME_RE.test(haystack) || /(photography|homeswap|seo|saas|software|analytics)/i.test(cleanDom)) {
+        continue;
+      }
+      const hostStem = cleanDom.split('.')[0].replace(/[^a-z0-9]/g, '');
+      const tokenHits = nameTokens.filter((tok) => haystack.includes(tok)).length;
+      const hostMatchesName =
+        nameTokens.some((tok) => hostStem.includes(tok)) ||
+        (norm.replace(/\s+/g, '').length >= 4 && hostStem.includes(norm.replace(/\s+/g, '').slice(0, 6)));
+      const domainRelevant =
+        CORE_CLEANING_INDUSTRY_RE.test(haystack) ||
+        (allowDistributorContext && DISTRIBUTOR_INDUSTRY_RE.test(haystack));
+
+      if (domainRelevant && hostMatchesName && (tokenHits > 0 || /[^\x00-\x7F]/.test(cleanName))) {
+        const candCcTld = inferCountryFromCcTld(cleanDom);
+        if (market && candCcTld && candCcTld !== market.code && !cleanDom.endsWith('.eu')) {
+          const bothEu = EU_MARKET_SET.has(market.code) && EU_MARKET_SET.has(candCcTld);
+          const bothAnz = ANZ_MARKET_SET.has(market.code) && ANZ_MARKET_SET.has(candCcTld);
+          if (!bothEu && !bothAnz) continue;
+        }
+        const matchesCcTld = market?.ccTlds.some((tld) => cleanDom.endsWith(tld)) ?? false;
+        if (matchesCcTld) ccMatched.push(cleanDom);
+        else genericMatched.push(cleanDom);
+      }
     }
+    for (const d of [...ccMatched, ...genericMatched]) pushCand(d);
 
     if (preferCountrySearch && candidateQueue.length === 0) {
       const cb = await resolveViaClearbitSuggest(cleanName, norm, market?.code);
       if (cb) pushCand(cb);
     }
 
-    // 3. Mandatory Live Verification Gate: only attach a domain after live page content confirms brand + industry match
-    for (const cand of candidateQueue.slice(0, 3)) {
-      if (options.skipLiveVerify) {
-        domain = cand;
-        website = `https://${cand}`;
-        websiteVerified = false;
-        break;
-      }
-      const verdict = await verifyCandidateWebsite(cand, cleanName, {
-        expectedCountryCode: market?.code,
-        allowDistributorContext,
-      });
-      if (verdict.verified && verdict.finalDomain) {
-        domain = verdict.finalDomain;
-        website = verdict.finalUrl || `https://${verdict.finalDomain}`;
+    const topCands = candidateQueue.slice(0, 3);
+    if (options.skipLiveVerify && topCands.length > 0) {
+      domain = topCands[0];
+      website = `https://${topCands[0]}`;
+      websiteVerified = false;
+    } else if (topCands.length > 0) {
+      const verdicts = await Promise.all(
+        topCands.map((cand) =>
+          verifyCandidateWebsite(cand, cleanName, {
+            expectedCountryCode: market?.code,
+            allowDistributorContext,
+          }),
+        ),
+      );
+      const best = verdicts.find((v) => v.verified && v.finalDomain);
+      if (best && best.finalDomain) {
+        domain = best.finalDomain;
+        website = best.finalUrl || `https://${best.finalDomain}`;
         websiteVerified = true;
-        break;
       }
     }
   }
@@ -809,10 +804,17 @@ export async function auditBrandWebsiteAndFactory(input: {
           `"${cleanQ}" ("manufacturing facility" OR "own factory" OR "manufacturing plant" OR "owned by" OR "subsidiary of") (detergent OR laundry OR cleaning OR household)`,
           5,
         );
-        const normNeedle = cleanQ.toLowerCase().split(/\s+/)[0] || '';
+        const cleanLower = cleanQ.toLowerCase();
+        const sigTokens = normalizeCompanyName(cleanQ)
+          .split(' ')
+          .filter((t) => t.length >= 3 && !GENERIC_NON_UNIQUE_TERMS.has(t));
         const matchedSnippets = hits
           .map((h) => `${h.title} ${h.content}`)
-          .filter((txt) => normNeedle.length >= 3 && txt.toLowerCase().includes(normNeedle))
+          .filter((txt) => {
+            const lower = txt.toLowerCase();
+            if (lower.includes(cleanLower)) return true;
+            return sigTokens.length > 0 && sigTokens.every((t) => lower.includes(t));
+          })
           .join(' \n ');
 
         if (matchedSnippets) {

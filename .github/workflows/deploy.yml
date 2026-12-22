@@ -1,70 +1,189 @@
-name: Deploy to Production Server
+name: CI/CD · Test & Auto-Deploy
 
 on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
+    inputs:
+      rollback_sha:
+        description: '可选：指定回滚/部署的目标 Commit SHA（留空则部署当前分支最新提交）'
+        required: false
+        default: ''
+        type: string
+      skip_tests:
+        description: '紧急热修时跳过 CI 集成测试（默认关闭）'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
-concurrency:
-  group: deploy-production
-  cancel-in-progress: false
-
 jobs:
-  deploy:
-    name: Deploy to /opt/botein
+  ci:
+    name: CI · Typecheck, Build & PG16 Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_tests == true) }}
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: botein
+          POSTGRES_USER: botein
+          POSTGRES_PASSWORD: botein_ci_password
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd="pg_isready -U botein -d botein"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate required secrets
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run check
+
+      - name: Production build (Vite + tsc)
+        run: npm run build
+
+      - name: Run unit & PostgreSQL 16 integration tests
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgres://botein:botein_ci_password@127.0.0.1:5439/botein
+          BOTEIN_SECRET_KEY: ci-ephemeral-secret-key-for-github-actions-32chars
+          ENABLE_RADAR_SCHEDULER: 'false'
+        run: npm test
+
+  deploy:
+    name: CD · Auto-Deploy to Production Server
+    needs: [ci]
+    if: >-
+      always() &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (needs.ci.result == 'success' || needs.ci.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate deployment secrets
+        id: auth
         env:
           SSH_HOST: ${{ secrets.SSH_HOST }}
           SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
         run: |
           set -euo pipefail
           missing=()
           [ -n "${SSH_HOST}" ] || missing+=("SSH_HOST")
           [ -n "${SSH_USER}" ] || missing+=("SSH_USER")
-          [ -n "${SSH_PASSWORD}" ] || missing+=("SSH_PASSWORD")
+          if [ -z "${SSH_PRIVATE_KEY}" ] && [ -z "${SSH_PASSWORD}" ]; then
+            missing+=("SSH_PRIVATE_KEY or SSH_PASSWORD")
+          fi
           if [ "${#missing[@]}" -gt 0 ]; then
             echo "::error::Missing required GitHub Actions secret(s): ${missing[*]}"
             exit 1
           fi
+          if [ -n "${SSH_PRIVATE_KEY}" ]; then
+            echo "mode=key" >> "${GITHUB_OUTPUT}"
+          else
+            echo "mode=password" >> "${GITHUB_OUTPUT}"
+          fi
 
-      - name: Install sshpass
+      - name: Install sshpass (password auth fallback)
+        if: steps.auth.outputs.mode == 'password'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq sshpass
 
-      - name: Deploy over SSH (password auth)
+      - name: Deploy to remote server over SSH
         env:
+          AUTH_MODE: ${{ steps.auth.outputs.mode }}
           SSH_HOST: ${{ secrets.SSH_HOST }}
           SSH_USER: ${{ secrets.SSH_USER }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           SSHPASS: ${{ secrets.SSH_PASSWORD }}
-          DEPLOY_DIR: /opt/botein
-          DEPLOY_BRANCH: main
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/botein' }}
+          DEPLOY_BRANCH: ${{ vars.DEPLOY_BRANCH || 'main' }}
+          TARGET_SHA: ${{ inputs.rollback_sha || github.sha }}
           REPO_URL: https://github.com/${{ github.repository }}.git
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           PORT="${SSH_PORT:-22}"
-          sshpass -e ssh \
-            -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null \
-            -o PubkeyAuthentication=no \
-            -o PreferredAuthentications=password \
-            -o ConnectTimeout=15 \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=40 \
-            -p "${PORT}" \
-            "${SSH_USER}@${SSH_HOST}" \
-            "bash -s -- '${DEPLOY_DIR}' '${REPO_URL}' '${GITHUB_SHA}' '${DEPLOY_BRANCH}'" \
-            < scripts/deploy-remote.sh
+          START_TS="$(date +%s)"
+
+          # Short-lived Basic Auth header for private/public repo fetch (never written to remote .git/config)
+          GIT_AUTH_B64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w 0)"
+
+          SSH_COMMON_OPTS=(
+            -o StrictHostKeyChecking=no
+            -o UserKnownHostsFile=/dev/null
+            -o ConnectTimeout=15
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=40
+            -p "${PORT}"
+          )
+
+          REMOTE_CMD="bash -s -- '${DEPLOY_DIR}' '${REPO_URL}' '${TARGET_SHA}' '${DEPLOY_BRANCH}'"
+
+          # Stream GIT_AUTH_B64 over encrypted SSH stdin so it never appears in remote process args
+          stream_script() {
+            printf 'export GIT_AUTH_B64=%q\n' "${GIT_AUTH_B64}"
+            cat scripts/deploy-remote.sh
+          }
+
+          if [ "${AUTH_MODE}" = "key" ]; then
+            KEY_FILE="$(mktemp)"
+            trap 'rm -f "${KEY_FILE}"' EXIT
+            printf '%s\n' "${SSH_PRIVATE_KEY}" > "${KEY_FILE}"
+            chmod 600 "${KEY_FILE}"
+            stream_script | ssh \
+              "${SSH_COMMON_OPTS[@]}" \
+              -i "${KEY_FILE}" \
+              -o IdentitiesOnly=yes \
+              -o BatchMode=yes \
+              "${SSH_USER}@${SSH_HOST}" \
+              "${REMOTE_CMD}"
+          else
+            stream_script | sshpass -e ssh \
+              "${SSH_COMMON_OPTS[@]}" \
+              -o PubkeyAuthentication=no \
+              -o PreferredAuthentications=password \
+              "${SSH_USER}@${SSH_HOST}" \
+              "${REMOTE_CMD}"
+          fi
+
+          DURATION="$(( $(date +%s) - START_TS ))"
+          {
+            echo "### 🚀 Botein 生产部署成功"
+            echo "- **分支 / Commit**: \`${DEPLOY_BRANCH}\` @ \`${TARGET_SHA:0:8}\`"
+            echo "- **部署目录**: \`${DEPLOY_DIR}\`"
+            echo "- **认证方式**: \`${AUTH_MODE}\`"
+            echo "- **耗时**: ${DURATION}s"
+          } >> "${GITHUB_STEP_SUMMARY}"

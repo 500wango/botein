@@ -1,10 +1,13 @@
 import type pg from 'pg';
+import { mapWithConcurrency } from '../lib/concurrency.ts';
 import {
   detectCategoriesFromText,
   detectGiantParent,
   detectIndustrialCleaningEntity,
   detectSelfManufacturer,
+  isGarbageOrGenericBrandName,
   isNonBrandDirectoryHost,
+  normalizeCompanyName,
   normalizeDomain,
   upsertBrandEntity,
   upsertSignal,
@@ -245,9 +248,10 @@ async function ingestEmergingCandidates(
   let qualified = 0;
   let excludedGiants = 0;
 
+  const filteredCandidates: DiscoveredEmergingCandidate[] = [];
   for (const cand of candidates) {
-    if (brandIds.length >= maxLeads) break;
-    const normKey = cand.brandName.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (isGarbageOrGenericBrandName(cand.brandName).isGarbage) continue;
+    const normKey = normalizeCompanyName(cand.brandName);
     if (!normKey || seenNames.has(normKey)) continue;
     seenNames.add(normKey);
 
@@ -258,7 +262,12 @@ async function ingestEmergingCandidates(
       excludedGiants++;
       continue;
     }
+    filteredCandidates.push(cand);
+  }
 
+  await mapWithConcurrency(filteredCandidates.slice(0, maxLeads * 2), 4, async (cand) => {
+    if (brandIds.length >= maxLeads) return;
+    const normKey = normalizeCompanyName(cand.brandName);
     try {
       let resolved: { domain: string; website: string; linkedinUrl: string; websiteVerified?: boolean };
       if (cand.directDomain) {
@@ -267,19 +276,22 @@ async function ingestEmergingCandidates(
           ? { domain: verdict.finalDomain, website: verdict.finalUrl, linkedinUrl: '', websiteVerified: true }
           : { domain: '', website: '', linkedinUrl: '', websiteVerified: false };
       } else {
-        resolved = await resolveEntityWebsiteAndLinkedin(cand.brandName, 'laundry cleaning', { includeLinkedin: true });
+        // Avoid firing paid LinkedIn SERP calls during unverified discovery; LinkedIn is resolved later in People Waterfall
+        resolved = await resolveEntityWebsiteAndLinkedin(cand.brandName, 'laundry cleaning');
       }
+
+      if (brandIds.length >= maxLeads) return;
 
       let domain = resolved.websiteVerified ? resolved.domain : '';
       if (domain) {
-        if (seenDomains.has(domain)) continue;
+        if (seenDomains.has(domain)) return;
         seenDomains.add(domain);
         if (
           detectGiantParent(cand.brandName, domain).isGiant ||
           detectSelfManufacturer(cand.brandName, domain).isSelfMfg
         ) {
           excludedGiants++;
-          continue;
+          return;
         }
       }
 
@@ -292,7 +304,7 @@ async function ingestEmergingCandidates(
         if (probed) {
           if (probed.excludedGiant) {
             excludedGiants++;
-            continue;
+            return;
           }
           brandId = probed.brandId;
         } else if (!cand.directDomain) {
@@ -314,7 +326,7 @@ async function ingestEmergingCandidates(
         });
         if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(upserted.icpSegment)) {
           excludedGiants++;
-          continue;
+          return;
         }
         brandId = upserted.id;
       }
@@ -332,12 +344,14 @@ async function ingestEmergingCandidates(
         dedupKey: `${cand.signalType.toLowerCase()}:${normKey}`,
       });
 
-      brandIds.push(brandId);
-      qualified++;
+      if (brandIds.length < maxLeads) {
+        brandIds.push(brandId);
+        qualified++;
+      }
     } catch (e) {
       errors.push(`${cand.brandName}: ${e instanceof Error ? e.message : String(e)}`);
     }
-  }
+  });
 
   return {
     discovered: candidates.length,

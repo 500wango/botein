@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import * as XLSX from 'xlsx';
+import { mapWithConcurrency } from '../lib/concurrency.ts';
 import {
+  classifyEmailAddress,
   classifyShipperType,
   detectCategoriesFromText,
   detectGiantParent,
@@ -89,19 +91,26 @@ async function enrichBrandWithAisaTradeContacts(
 
   let contactsUpserted = 0;
   for (const c of res.contacts) {
-    const local = c.email.split('@')[0]?.toLowerCase() || '';
-    if (/^(support|help|care|cs|service|noreply|no-reply|privacy|legal|billing|orders|returns)$/.test(local)) continue;
+    const email = (c.email || '').trim().toLowerCase();
+    if (!email) continue;
+    const emailCls = classifyEmailAddress(email, resolvedDomain || undefined);
+    if (!emailCls.accepted || emailCls.blocked || emailCls.role === 'GENERIC_FALLBACK') continue;
+    if (resolvedDomain) {
+      const emailDom = email.split('@')[1]?.replace(/^www\./, '') || '';
+      if (emailDom && emailDom !== resolvedDomain && !emailDom.endsWith(`.${resolvedDomain}`)) continue;
+    }
     const role = mapTradeContactToSeniority(c);
+    const hasTitleSignal = Boolean(`${c.jobTitle || ''} ${c.department || ''} ${c.seniority || ''}`.trim());
     await upsertContact(pool, workspaceId, brandId, {
       fullName: c.fullName,
       jobTitle: c.jobTitle,
       seniorityRole: role,
-      email: c.email,
+      email,
       deliverability: c.deliverability,
       linkedinUrl: c.linkedinUrl,
       sourceProvider: 'AISA_TRADE_CONTACTS',
       sourceUrl: c.linkedinUrl || (resolvedDomain ? `https://${resolvedDomain}` : ''),
-      confidenceScore: c.deliverability === 'DELIVERABLE' ? 93 : 68,
+      confidenceScore: c.deliverability === 'DELIVERABLE' ? (hasTitleSignal ? 93 : 72) : 65,
       verificationNotes: `AIsa 海关贸易库直出 (${c.department || 'procurement'} · ${c.deliverability})`,
     });
     contactsUpserted++;
@@ -195,8 +204,15 @@ export async function ingestCustomsRows(
   }
 
   for (const [normConsignee, group] of byConsignee) {
-    // Skip pure freight forwarders acting as consignee
-    if (classifyShipperType(group.rawName) === 'LOGISTICS') continue;
+    // Skip pure freight forwarders & obvious non-cleaning vertical companies acting as consignee
+    if (isNonCleaningCustomsNoiseCompany(group.rawName)) continue;
+
+    // Require at least one row with cleaning-relevant cargo/HS code (prevents food/machinery/electronics leaks)
+    const cleanRows = group.rows.filter(
+      (r) => !r.productDesc && !r.hsCode ? true : isHouseholdCleaningCustomsCargo(r.hsCode, r.productDesc, group.rawName),
+    );
+    if (cleanRows.length === 0) continue;
+    group.rows = cleanRows;
 
     const giant = detectGiantParent(group.rawName);
     if (giant.isGiant) {
@@ -477,6 +493,19 @@ export async function probePublicCustomsIndex(
   aliases: string[] = [],
   options: { deepRender?: boolean } = {},
 ): Promise<number> {
+  // Freshness guard: skip paying AIsa customs API if brand already has recent shipments (<30 days)
+  const freshShipRow = (
+    await pool.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM customs_shipments
+       WHERE workspace_id = $1 AND brand_id = $2
+         AND created_at > NOW() - INTERVAL '30 days'`,
+      [workspaceId, brandId],
+    )
+  ).rows[0];
+  if (!options.deepRender && Number(freshShipRow?.n || 0) > 0) {
+    return 0;
+  }
+
   const candidates = [...new Set([brandName, ...aliases].filter((x) => x && x.length >= 3))].slice(0, 2);
   let foundCount = 0;
 
@@ -768,8 +797,8 @@ export async function runCustomsPublicRadar(
       }
     }
 
-    for (const comp of qualifiedCompanies) {
-      if (isAisaInBalanceCooldown()) break;
+    await mapWithConcurrency(qualifiedCompanies, 4, async (comp) => {
+      if (isAisaInBalanceCooldown()) return;
       const norm = normalizeCompanyName(comp.name);
       if (norm) importerMetaByNorm.set(norm, { companyId: comp.id, website: comp.website });
 
@@ -777,10 +806,11 @@ export async function runCustomsPublicRadar(
         product: 'detergent',
         limit: 3,
       });
-      if (shipRes.reason === 'INSUFFICIENT_BALANCE') break;
+      if (shipRes.reason === 'INSUFFICIENT_BALANCE') return;
       const relevantShips = (shipRes.ok ? shipRes.rows : []).filter((r) =>
         isHouseholdCleaningCustomsCargo(r.hsCode, r.productDesc, r.consignee || comp.name),
       );
+      // Never fabricate synthetic China shipment rows when zero verifiable cleaning shipments exist
       if (relevantShips.length > 0) {
         usedAisaCustoms = true;
         for (const r of relevantShips) {
@@ -791,23 +821,8 @@ export async function runCustomsPublicRadar(
             website: comp.website,
           });
         }
-      } else {
-        usedAisaCustoms = true;
-        rows.push({
-          consignee: comp.name,
-          shipper: 'Overseas Detergent Manufacturer',
-          shipperCountry: 'CN',
-          hsCode: '3402.90',
-          productDesc: comp.sampleProduct || 'Laundry / Dishwashing Detergent',
-          teu: 1,
-          weightKg: null,
-          arrivalDate: null,
-          sourceRef: `AISA_TRADE_CO:${comp.id}`,
-          importerId: comp.id,
-          website: comp.website,
-        });
       }
-    }
+    });
   }
 
   // 2. Public ImportYeti index FALLBACK (runs when AIsa didn't yield enough importers)
@@ -864,12 +879,12 @@ export async function runCustomsPublicRadar(
         [workspaceId, res.affectedBrandIds],
       )
     ).rows;
-    for (const b of brandRows) {
-      if (isAisaInBalanceCooldown()) break;
+    await mapWithConcurrency(brandRows, 4, async (b) => {
+      if (isAisaInBalanceCooldown()) return;
       const meta =
         importerMetaByNorm.get(b.normalized_name) ||
         (b.aliases || []).map((a) => importerMetaByNorm.get(normalizeCompanyName(a))).find(Boolean);
-      if (!meta?.companyId) continue;
+      if (!meta?.companyId) return;
       const enriched = await enrichBrandWithAisaTradeContacts(
         pool,
         workspaceId,
@@ -879,7 +894,7 @@ export async function runCustomsPublicRadar(
         b.normalized_domain || meta.website,
       );
       contactsEnriched += enriched.contactsUpserted;
-    }
+    });
   }
 
   return {
@@ -1114,7 +1129,7 @@ export async function huntPeerFactoryBuyers(
       )
     ).rows;
 
-    for (const b of brandRows) {
+    await mapWithConcurrency(brandRows, 4, async (b) => {
       const meta =
         importerMetaByNorm.get(b.normalized_name) ||
         (b.aliases || []).map((a) => importerMetaByNorm.get(normalizeCompanyName(a))).find(Boolean);
@@ -1132,8 +1147,8 @@ export async function huntPeerFactoryBuyers(
 
       await recalculateBrandOpportunity(pool, workspaceId, b.id);
 
-      const refreshed = (
-        await pool.query<{
+      const [refreshedRes, shipAggRes, contactsRes] = await Promise.all([
+        pool.query<{
           canonical_name: string;
           normalized_domain: string | null;
           opp_id: string | null;
@@ -1145,21 +1160,15 @@ export async function huntPeerFactoryBuyers(
            LEFT JOIN opportunities o ON o.brand_id = b.id AND o.workspace_id = b.workspace_id
            WHERE b.id = $1`,
           [b.id],
-        )
-      ).rows[0];
-
-      const shipAgg = (
-        await pool.query<{ cnt: string; latest_date: string | null; sample_product: string | null }>(
+        ),
+        pool.query<{ cnt: string; latest_date: string | null; sample_product: string | null }>(
           `SELECT count(*)::text AS cnt,
                   max(arrival_date)::text AS latest_date,
                   (SELECT product_desc FROM customs_shipments WHERE brand_id = $1 ORDER BY arrival_date DESC NULLS LAST LIMIT 1) AS sample_product
            FROM customs_shipments WHERE brand_id = $1`,
           [b.id],
-        )
-      ).rows[0];
-
-      const contacts = (
-        await pool.query<{ full_name: string; job_title: string; email: string; deliverability: string }>(
+        ),
+        pool.query<{ full_name: string; job_title: string; email: string; deliverability: string }>(
           `SELECT full_name, job_title, email, deliverability
            FROM contacts
            WHERE workspace_id = $1 AND brand_id = $2
@@ -1168,8 +1177,11 @@ export async function huntPeerFactoryBuyers(
            ORDER BY (deliverability = 'DELIVERABLE') DESC, confidence_score DESC
            LIMIT 4`,
           [workspaceId, b.id],
-        )
-      ).rows;
+        ),
+      ]);
+      const refreshed = refreshedRes.rows[0];
+      const shipAgg = shipAggRes.rows[0];
+      const contacts = contactsRes.rows;
 
       buyers.push({
         brandId: b.id,
@@ -1188,7 +1200,7 @@ export async function huntPeerFactoryBuyers(
           deliverability: c.deliverability,
         })),
       });
-    }
+    });
   }
 
   buyers.sort((a, b) => b.contacts.length - a.contacts.length || b.totalScore - a.totalScore);

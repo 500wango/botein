@@ -1,11 +1,14 @@
 import type pg from 'pg';
 import { getCountryMarket, getMarketsByCodes, type CountryMarketConfig } from '../lib/country-markets.ts';
+import { mapWithConcurrency } from '../lib/concurrency.ts';
 import {
   assessLocalBrandOrigin,
   detectCategoriesFromText,
   detectGiantParent,
+  detectIndustrialCleaningEntity,
   detectSelfManufacturer,
   detectWholesaleBuyerEntity,
+  inferCountryFromCcTld,
   inferMarketCountry,
   isGarbageOrGenericBrandName,
   type LocalOriginStatus,
@@ -132,9 +135,20 @@ export function isValidLaundryPodListing(listing: RawCountryPodListing): boolean
 
   const cats = detectCategoriesFromText(title);
   if (cats.includes('LAUNDRY_PODS')) return true;
-  // Also allow local-language pod/capsule wording in Google Shopping / Local Retail titles
-  return /\b(pods?|pacs?|capsules?|waschkapseln|wascapsules?|kapsu[lł]ki|tv[aä]ttkapslar|vaskekapsler|pyykinpesukapselit|pesukapselit|pesukapslid|kapsle|kapsuly|mos[oó]kapszul[aá]k?|kapsule|kapsula|kapsul|vi[eê]n\s*gi[aặ]t)\b|(?:þvottahylki|skalbimo\s*kapsul|ve[lļ]as\s*kapsulas|κ[αά]ψουλες|капсулы\s*для\s*стирки|капсули\s*(?:для\s*прання|за\s*пране|за\s*перење)|[cç]ama[sş][ıi]r\s*kaps[uü]l[uü]?|kaps[uü]l\s*deterjan|ジェルボール|洗濯ボール|캡슐세제|세탁캡슐|เจลบอลซักผ้า|แคปซูลซักผ้า|كبسولات\s*غسيل)/i.test(
-    title,
+  // Local-language unambiguous laundry pod/capsule terms (non-English)
+  if (
+    /\b(waschkapseln|wascapsules?|kapsu[lł]ki|tv[aä]ttkapslar|vaskekapsler|pyykinpesukapselit|pesukapselit|pesukapslid|mos[oó]kapszul[aá]k?|vi[eê]n\s*gi[aặ]t)\b|(?:þvottahylki|skalbimo\s*kapsul|ve[lļ]as\s*kapsulas|κ[αά]ψουλες\s*πλυντηρ|капсулы\s*для\s*стирки|капсули\s*(?:для\s*прання|за\s*пране|за\s*перење)|[cç]ama[sş][ıi]r\s*kaps[uü]l[uü]?|kaps[uü]l\s*deterjan|ジェルボール|洗濯ボール|캡슐세제|세탁캡슐|เจลบอลซักผ้า|แคปซูลซักผ้า|كبسولات\s*غسيل)/i.test(
+      title,
+    )
+  ) {
+    return true;
+  }
+  // English / ambiguous "pods|pacs|capsules|kapsle|kapsul" MUST co-occur with laundry/detergent/wash context (blocks coffee/vape/vitamin pods)
+  return (
+    /\b(pods?|pacs?|capsules?|kapsle|kapsuly|kapsule|kapsula|kapsul)\b/i.test(title) &&
+    /\b(laundry|detergent|wash(?:ing)?|wasch|lessive|detersivo|lavander|roupa|pranie|pradlo|pr[aá]dlo|tv[aä]tt|vask|pesu|mos[oó]|gi[aặ]t|deterjen)\b/i.test(
+      title,
+    )
   );
 }
 
@@ -222,6 +236,8 @@ export function aggregateCountryBrandRankings(
   for (const [brandKey, g] of groups.entries()) {
     const giant = detectGiantParent(g.displayName);
     const selfMfg = detectSelfManufacturer(g.displayName, undefined, g.topTitle);
+    const industrial = detectIndustrialCleaningEntity(g.displayName, g.topTitle);
+    if (industrial.isIndustrial) continue;
     const skuCount = g.listings.length;
     const demandVolume = g.totalReviews + g.totalBought;
     const presenceScore = Number(
@@ -309,135 +325,143 @@ async function harvestCountryListings(
   const creds = await getAisaAmazonCredentials(pool, workspaceId);
   const primaryKw = market.podKeywords[0] || 'laundry detergent pods';
 
-  // Channel 1A: AIsa DataForSEO Amazon Products Live (for 20 countries with local Amazon)
-  if (creds && market.amazonDomain && (await reserveBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05))) {
-    let actualSpend = 0;
-    try {
-      const res = await callAisaDataForSeo<{
-        items?: Array<{
-          asin?: string;
-          title?: string;
-          brand?: string;
-          price_from?: number;
-          currency?: string;
-          rating?: { value?: number; votes_count?: number };
-          bought_past_month?: string | number;
-          rank_absolute?: number;
-          url?: string;
-        }>;
-      }>(creds, 'merchant/amazon/products/live/advanced', [
-        {
-          keyword: primaryKw,
-          location_code: market.dataForSeoLocationCode,
-          language_code: market.amazonLanguageCode || 'en_US',
-          se_domain: market.amazonDomain,
-          depth: 100,
-        },
-      ]);
-      actualSpend = res.cost || 0.03;
-      await reconcileReservedBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05, actualSpend);
-
-      let fallbackRank = 1;
-      for (const item of res.data.items || []) {
-        if (!item.asin || !item.title) continue;
-        listings.push({
-          channel: 'AMAZON',
-          countryCode: market.code,
-          brandRaw: item.brand || '',
-          title: item.title,
-          rank: item.rank_absolute || fallbackRank++,
-          asin: item.asin,
-          url: item.url || `https://www.${market.amazonDomain}/dp/${item.asin}`,
-          priceLocal: item.price_from ? Number(item.price_from) : null,
-          currency: item.currency || market.currency,
-          reviewCount: item.rating?.votes_count ? Number(item.rating.votes_count) : null,
-          boughtPastMonth: parseBoughtNumber(item.bought_past_month),
-        });
-      }
-    } catch (e) {
-      await reconcileReservedBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05, actualSpend);
-      errors.push(`${market.code} Amazon Top-100: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-
-  // Channel 1B: AIsa DataForSEO Google Shopping Live (covers ALL 63 countries)
-  if (creds && (await reserveBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05))) {
-    let actualSpend = 0;
-    try {
-      const res = await callAisaDataForSeo<{
-        items?: Array<{
-          title?: string;
-          seller?: string;
-          domain?: string;
-          brand?: string;
-          price?: number;
-          currency?: string;
-          product_rating?: { value?: number; votes_count?: number };
-          rank_absolute?: number;
-          url?: string;
-          shopping_url?: string;
-        }>;
-      }>(creds, 'merchant/google/products/live/advanced', [
-        {
-          keyword: primaryKw,
-          location_code: market.dataForSeoLocationCode,
-          language_code: market.dataForSeoLanguageCode,
-          depth: 100,
-        },
-      ]);
-      actualSpend = res.cost || 0.03;
-      await reconcileReservedBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05, actualSpend);
-
-      let fallbackRank = 1;
-      for (const item of res.data.items || []) {
-        if (!item.title) continue;
-        listings.push({
-          channel: 'GOOGLE_SHOPPING',
-          countryCode: market.code,
-          brandRaw: item.brand || '',
-          title: item.title,
-          rank: item.rank_absolute || fallbackRank++,
-          url: item.url || item.shopping_url || '',
-          priceLocal: item.price ? Number(item.price) : null,
-          currency: item.currency || market.currency,
-          reviewCount: item.product_rating?.votes_count ? Number(item.product_rating.votes_count) : null,
-          sellerDomain: item.domain || item.seller || '',
-        });
-      }
-    } catch (e) {
-      await reconcileReservedBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05, actualSpend);
-      errors.push(`${market.code} Google Shopping: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-
-  // Channel 1C: Free Local Retail & Regional Marketplace Supplement (Coupang/Shopee/Woolworths/Bol/Allegro/Rakuten/Boots etc.)
-  const retailSites = market.localRetailDomains.slice(0, 3);
-  if (retailSites.length > 0) {
-    const siteFilter = retailSites.map((d) => `site:${d}`).join(' OR ');
-    const queries = [
-      `(${siteFilter}) "${primaryKw}"`,
-      ...(market.podKeywords[1] ? [`(${siteFilter}) "${market.podKeywords[1]}"`] : []),
-    ];
-    let localRank = 1;
-    for (const q of queries.slice(0, 2)) {
+  // Run Channel 1A (Amazon), 1B (Google Shopping), and 1C (Local Retail) concurrently
+  await Promise.all([
+    // Channel 1A: AIsa DataForSEO Amazon Products Live (for 20 countries with local Amazon)
+    (async () => {
+      if (!creds || !market.amazonDomain) return;
+      if (!(await reserveBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05))) return;
+      let actualSpend = 0;
       try {
-        const hits = await searchSearxng(q, 10);
-        for (const h of hits) {
+        const res = await callAisaDataForSeo<{
+          items?: Array<{
+            asin?: string;
+            title?: string;
+            brand?: string;
+            price_from?: number;
+            currency?: string;
+            rating?: { value?: number; votes_count?: number };
+            bought_past_month?: string | number;
+            rank_absolute?: number;
+            url?: string;
+          }>;
+        }>(creds, 'merchant/amazon/products/live/advanced', [
+          {
+            keyword: primaryKw,
+            location_code: market.dataForSeoLocationCode,
+            language_code: market.amazonLanguageCode || 'en_US',
+            se_domain: market.amazonDomain,
+            depth: 100,
+          },
+        ]);
+        actualSpend = res.cost || 0.03;
+        await reconcileReservedBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05, actualSpend);
+
+        let fallbackRank = 1;
+        for (const item of res.data.items || []) {
+          if (!item.asin || !item.title) continue;
           listings.push({
-            channel: 'LOCAL_RETAIL',
+            channel: 'AMAZON',
             countryCode: market.code,
-            brandRaw: '',
-            title: `${h.title}`.slice(0, 220),
-            rank: localRank++,
-            url: h.url,
-            currency: market.currency,
+            brandRaw: item.brand || '',
+            title: item.title,
+            rank: item.rank_absolute || fallbackRank++,
+            asin: item.asin,
+            url: item.url || `https://www.${market.amazonDomain}/dp/${item.asin}`,
+            priceLocal: item.price_from ? Number(item.price_from) : null,
+            currency: item.currency || market.currency,
+            reviewCount: item.rating?.votes_count ? Number(item.rating.votes_count) : null,
+            boughtPastMonth: parseBoughtNumber(item.bought_past_month),
           });
         }
       } catch (e) {
-        errors.push(`${market.code} Local Retail: ${e instanceof Error ? e.message : String(e)}`);
+        await reconcileReservedBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05, actualSpend);
+        errors.push(`${market.code} Amazon Top-100: ${e instanceof Error ? e.message : String(e)}`);
       }
-    }
-  }
+    })(),
+
+    // Channel 1B: AIsa DataForSEO Google Shopping Live (covers ALL 63 countries)
+    (async () => {
+      if (!creds) return;
+      if (!(await reserveBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05))) return;
+      let actualSpend = 0;
+      try {
+        const res = await callAisaDataForSeo<{
+          items?: Array<{
+            title?: string;
+            seller?: string;
+            domain?: string;
+            brand?: string;
+            price?: number;
+            currency?: string;
+            product_rating?: { value?: number; votes_count?: number };
+            rank_absolute?: number;
+            url?: string;
+            shopping_url?: string;
+          }>;
+        }>(creds, 'merchant/google/products/live/advanced', [
+          {
+            keyword: primaryKw,
+            location_code: market.dataForSeoLocationCode,
+            language_code: market.dataForSeoLanguageCode,
+            depth: 100,
+          },
+        ]);
+        actualSpend = res.cost || 0.03;
+        await reconcileReservedBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05, actualSpend);
+
+        let fallbackRank = 1;
+        for (const item of res.data.items || []) {
+          if (!item.title) continue;
+          listings.push({
+            channel: 'GOOGLE_SHOPPING',
+            countryCode: market.code,
+            brandRaw: item.brand || '',
+            title: item.title,
+            rank: item.rank_absolute || fallbackRank++,
+            url: item.url || item.shopping_url || '',
+            priceLocal: item.price ? Number(item.price) : null,
+            currency: item.currency || market.currency,
+            reviewCount: item.product_rating?.votes_count ? Number(item.product_rating.votes_count) : null,
+            sellerDomain: item.domain || item.seller || '',
+          });
+        }
+      } catch (e) {
+        await reconcileReservedBudget(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS', 0.05, actualSpend);
+        errors.push(`${market.code} Google Shopping: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    })(),
+
+    // Channel 1C: Free Local Retail & Regional Marketplace Supplement (Coupang/Shopee/Woolworths/Bol/Allegro/Rakuten/Boots etc.)
+    (async () => {
+      const retailSites = market.localRetailDomains.slice(0, 3);
+      if (retailSites.length === 0) return;
+      const siteFilter = retailSites.map((d) => `site:${d}`).join(' OR ');
+      const queries = [
+        `(${siteFilter}) "${primaryKw}"`,
+        ...(market.podKeywords[1] ? [`(${siteFilter}) "${market.podKeywords[1]}"`] : []),
+      ];
+      let localRank = 1;
+      for (const q of queries.slice(0, 2)) {
+        try {
+          const hits = await searchSearxng(q, 10);
+          for (const h of hits) {
+            listings.push({
+              channel: 'LOCAL_RETAIL',
+              countryCode: market.code,
+              brandRaw: '',
+              title: `${h.title}`.slice(0, 220),
+              rank: localRank++,
+              url: h.url,
+              currency: market.currency,
+            });
+          }
+        } catch (e) {
+          errors.push(`${market.code} Local Retail: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+    })(),
+  ]);
 
   return listings;
 }
@@ -557,13 +581,14 @@ export async function runGlobalCountryPodRankings(
     excludedGiants += marketGiants;
     let marketQualified = 0;
 
-    for (const cand of selectedChallengers) {
-      if (marketQualified >= maxBrandsPerCountry) break;
+    await mapWithConcurrency(selectedChallengers.slice(0, maxBrandsPerCountry * 2), 4, async (cand) => {
+      if (marketQualified >= maxBrandsPerCountry) return;
 
       try {
         const resolved = await resolveEntityWebsiteAndLinkedin(cand.brandName, market.localSearchContext, {
           countryCode: market.code,
         });
+        if (marketQualified >= maxBrandsPerCountry) return;
         const verifiedDomain = resolved.websiteVerified ? resolved.domain : '';
         const verifiedWebsite = resolved.websiteVerified ? resolved.website : '';
 
@@ -582,13 +607,14 @@ export async function runGlobalCountryPodRankings(
           }).catch(() => null);
           if (probed?.excludedGiant) {
             excludedGiants++;
-            continue;
+            return;
           }
           if (probed) {
             brandId = probed.brandId;
             storefrontVerified = true;
           }
-          inferredCountry = inferMarketCountry(verifiedDomain, market.currency);
+          // Do not force market.currency onto generic .com domains when assessing local origin
+          inferredCountry = inferCountryFromCcTld(verifiedDomain) || inferMarketCountry(verifiedDomain, null);
         }
 
         const originStatus = assessLocalBrandOrigin({
@@ -604,7 +630,7 @@ export async function runGlobalCountryPodRankings(
         // Filter out obvious cross-border Amazon-only gibberish white-label sellers
         if (originStatus === 'CROSS_BORDER_WHITE_LABEL' && cand.channelSources.length === 1 && cand.channelSources[0] === 'AMAZON') {
           filteredWhiteLabels++;
-          continue;
+          return;
         }
 
         if (!brandId) {
@@ -629,7 +655,7 @@ export async function runGlobalCountryPodRankings(
           });
           if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(up.icpSegment)) {
             excludedGiants++;
-            continue;
+            return;
           }
           brandId = up.id;
         } else {
@@ -708,13 +734,15 @@ export async function runGlobalCountryPodRankings(
           dedupKey: `country-pod-rank:${market.code}`,
         });
 
-        marketQualified++;
-        qualified++;
-        brandIds.push(brandId);
+        if (marketQualified < maxBrandsPerCountry) {
+          marketQualified++;
+          qualified++;
+          brandIds.push(brandId);
+        }
       } catch (e) {
         errors.push(`${market.code}/${cand.brandName}: ${e instanceof Error ? e.message : String(e)}`);
       }
-    }
+    });
 
     perCountrySummary[market.code] = {
       rawListings: rawListings.length,

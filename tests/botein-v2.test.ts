@@ -23,6 +23,8 @@ import {
   safeBrowserRender,
   setBrowserRendererForTest,
 } from '../server/lib/browser-fetch.ts';
+import { mapWithConcurrency, TtlLruCache } from '../server/lib/concurrency.ts';
+import { isValidLaundryPodListing } from '../server/connectors/country-pod-rankings.ts';
 import {
   assessLocalBrandOrigin,
   classifyEmailAddress,
@@ -40,6 +42,8 @@ import {
   inferMarketCountry,
   isGarbageOrGenericBrandName,
   isHouseholdCleaningCustomsCargo,
+  normalizeCompanyName,
+  normalizeDomain,
   parsePackCountAndUnitPrice,
   upsertBrandEntity,
   upsertContact,
@@ -2319,4 +2323,127 @@ test('23. Strict category classification, review sentiment & customs consignee/c
   assert.equal(isHouseholdCleaningCustomsCargo('3402.90', 'LED DISPLAY', 'OBISHENG TRADE INC.'), false);
   assert.equal(isHouseholdCleaningCustomsCargo('3402.90', 'MICROFIBER TOWEL', 'PURPOSEBUILT BRANDS'), false);
   assert.equal(isHouseholdCleaningCustomsCargo('340250', 'LAUNDRY DETERGENT PODS 60CT', 'DROPPS INC'), true);
+});
+
+test('24. World-class engine precision, deliverability safety, multi-script normalization & concurrency primitives', async () => {
+  // 1. Multi-script & diacritic-safe company normalization + subdomain/punycode domain normalization
+  assert.equal(normalizeCompanyName('Éco Wash Café Inc.'), 'eco wash cafe');
+  assert.equal(normalizeCompanyName('さらさ自然洗剤株式会社'), 'さらさ自然洗剤株式会社');
+  assert.equal(normalizeCompanyName('라브아 캡슐세제'), '라브아 캡슐세제');
+  assert.equal(normalizeDomain('https://store.dropps.com/products/pods'), 'dropps.com');
+  assert.equal(normalizeDomain('https://uk.smolproducts.com/'), 'smolproducts.com');
+  assert.equal(normalizeDomain('https://www.xn--bcher-kva.de/'), 'xn--bcher-kva.de');
+
+  // 2. Giant parent false-positive fixes & multilingual ownership disclosures
+  assert.equal(detectGiantParent('Bold Wash Co', 'boldwash.com').isGiant, false);
+  assert.equal(detectGiantParent('Surf Eco Laundry', 'surfeco.com').isGiant, false);
+  assert.equal(detectGiantParent('Breeze Clean Home', 'breezeclean.com').isGiant, false);
+  assert.equal(detectGiantParent('銀イオン洗濯ボール').isGiant, false);
+  assert.equal(detectGiantParent('Bold 2in1 Laundry Pods').isGiant, true);
+  assert.equal(detectGiantParent('Surf Excel Matic').isGiant, true);
+  assert.equal(detectGiantParent('AEON TOPVALU Laundry').isGiant, true);
+  assert.equal(detectGiantOwnershipDisclosure('Eine Marke der Henkel AG & Co. KGaA').isGiant, true);
+  assert.equal(detectGiantOwnershipDisclosure('Une marque du groupe Unilever').isGiant, true);
+
+  // 3. Support/legal hyphenated emails blocked (never promoted to OPS_SUPPLY_CHAIN)
+  assert.equal(classifyEmailAddress('customer-support@cleanwave.com', 'cleanwave.com').blocked, true);
+  assert.equal(classifyEmailAddress('privacy.policy@cleanwave.com', 'cleanwave.com').blocked, true);
+  assert.equal(classifyEmailAddress('order-help@cleanwave.com', 'cleanwave.com').blocked, true);
+  assert.equal(classifyEmailAddress('maya.lin@cleanwave.com', 'cleanwave.com').accepted, true);
+
+  // 4. AIsa email deliverability parsers reject invalid & never falsely promote unknown to DELIVERABLE
+  assert.equal(
+    parseAisaFindWorkEmailResponse({
+      status: 'found',
+      result: { candidates: [{ address: 'bad@brand.com', deliverability: 'undeliverable' }] },
+    }),
+    null,
+  );
+  const unknownWork = parseAisaFindWorkEmailResponse({
+    status: 'found',
+    result: { candidates: [{ address: 'ceo@brand.com', deliverability: 'unknown' }] },
+  });
+  assert.ok(unknownWork && unknownWork.deliverability !== 'DELIVERABLE');
+  assert.equal(
+    parseAisaFindymailResponse({ contact: { email: 'bad@brand.com', verified: false, status: 'invalid' } }),
+    null,
+  );
+  const unverifiedFe = parseAisaFullEnrichWorkEmailResponse({
+    data: { contact: { most_probable_email: 'ops@brand.com', most_probable_email_status: 'UNKNOWN' } },
+  });
+  assert.ok(unverifiedFe && unverifiedFe.deliverability === 'MX_VALID');
+
+  // 5. Review defect negation guards & mixed 1-2 star review preservation
+  assert.deepEqual(
+    clusterReviewDefects([
+      { rating: 1, text: 'No residue at all, never leaked, burst of fresh scent every wash, never clumped.' },
+    ]),
+    [],
+  );
+  const mixedClusters = clusterReviewDefects([
+    { rating: 2, text: 'I love the lavender scent, but the pods never dissolved in cold water and left slimy residue on shirts.' },
+    { rating: 1, text: 'Great packaging, however pods did not dissolve and left sticky film on dark clothes.' },
+  ]);
+  assert.equal(mixedClusters.length, 1);
+  assert.equal(mixedClusters[0].signalType, 'DISSOLUTION_FAILURE');
+  assert.equal(mixedClusters[0].count, 2);
+
+  // 6. Major NVOCC / 3PL logistics shipper detection
+  assert.equal(classifyShipperType('FLEXPORT INTERNATIONAL LLC'), 'LOGISTICS');
+  assert.equal(classifyShipperType('KUEHNE + NAGEL INC'), 'LOGISTICS');
+  assert.equal(classifyShipperType('EXPEDITORS INTERNATIONAL OF WASHINGTON'), 'LOGISTICS');
+  assert.equal(classifyShipperType('TO ORDER OF SHIPPER'), 'LOGISTICS');
+  assert.equal(classifyShipperType('NINGBO BRIGHT DAILY CHEMICALS CO., LTD.'), 'FACTORY');
+
+  // 7. Hardware container accessories excluded from laundry pods SKU classification
+  assert.deepEqual(classifyStorefrontSkuCategories('Acrylic Laundry Pods Storage Container with Lid', 'Accessories', ''), []);
+  assert.deepEqual(classifyStorefrontSkuCategories('Empty Glass Jar Dispenser for Dishwasher Pods', '', ''), []);
+  assert.deepEqual(classifyStorefrontSkuCategories('Plant-Based Laundry Detergent Pods 60ct', 'Laundry', ''), ['LAUNDRY_PODS']);
+
+  // 8. Non-laundry pods blocked in country pod rankings while genuine laundry pods pass
+  assert.equal(
+    isValidLaundryPodListing({ channel: 'GOOGLE_SHOPPING', countryCode: 'US', brandRaw: 'Nespresso', title: 'Vertuo Coffee Pods 50ct', rank: 1, url: '' }),
+    false,
+  );
+  assert.equal(
+    isValidLaundryPodListing({ channel: 'LOCAL_RETAIL', countryCode: 'UK', brandRaw: 'JUUL', title: 'Mint Refill Vape Pods 4 pack', rank: 2, url: '' }),
+    false,
+  );
+  assert.equal(
+    isValidLaundryPodListing({ channel: 'GOOGLE_SHOPPING', countryCode: 'US', brandRaw: 'Dropps', title: 'Dropps Stain & Odor Laundry Detergent Pods 64ct', rank: 3, url: '' }),
+    true,
+  );
+
+  // 9. Executive tenure evaluator scans ALL hits (2025/2026 departure in hit #2 overrides hit #1)
+  const tenure = evaluateExecutiveTenureFromHits('Jane Doe', 'CleanWave', 'cleanwave.com', [
+    { title: 'Jane Doe - COO at CleanWave | LinkedIn', url: 'https://linkedin.com/in/janedoe', content: 'COO at CleanWave' },
+    { title: 'Jane Doe - Former COO at CleanWave (2021 - 2025)', url: 'https://news.example.com/move', content: 'Previously COO at CleanWave (2021 - 2025)' },
+  ]);
+  assert.equal(tenure.status, 'LIKELY_DEPARTED');
+
+  // 10. Expanded WAF / thin HTML detection
+  assert.equal(detectBlockedOrThinHtml(406, '<html><body>Not Acceptable</body></html>').reason, 'HTTP_BLOCKED');
+  assert.equal(detectBlockedOrThinHtml(200, '<html><body>Please verify you are human - AWS WAF</body></html>').reason, 'WAF_CHALLENGE');
+
+  // 11. Concurrency utilities: TtlLruCache & mapWithConcurrency
+  const cache = new TtlLruCache<string, number>(2, 100);
+  cache.set('a', 1);
+  cache.set('b', 2);
+  assert.equal(cache.get('a'), 1); // promotes 'a'
+  cache.set('c', 3); // evicts 'b'
+  assert.equal(cache.get('b'), undefined);
+  assert.equal(cache.get('a'), 1);
+  assert.equal(cache.get('c'), 3);
+
+  let active = 0;
+  let maxActive = 0;
+  const results = await mapWithConcurrency([1, 2, 3, 4, 5, 6], 2, async (n) => {
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((r) => setTimeout(r, 10));
+    active--;
+    return n * 10;
+  });
+  assert.deepEqual(results, [10, 20, 30, 40, 50, 60]);
+  assert.ok(maxActive <= 2, `Concurrency exceeded limit: ${maxActive}`);
 });

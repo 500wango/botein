@@ -1,6 +1,10 @@
 import { getConfig } from '../config.ts';
+import { TtlLruCache } from './concurrency.ts';
 import type { SeniorityRole } from './entity-gate.ts';
 import { extractFirstJsonObject } from './pitch.ts';
+
+const judgeCache = new TtlLruCache<string, Record<string, unknown> | null>(500, 30 * 60_000);
+const inflightJudge = new Map<string, Promise<Record<string, unknown> | null>>();
 
 export interface SecMatchAdjudication {
   isSameCompany: boolean;
@@ -50,6 +54,12 @@ async function callPrecisionModelJson(
 ): Promise<Record<string, unknown> | null> {
   const cfg = getConfig();
   if (!cfg.modelApiKey || !cfg.modelBaseUrl) return null;
+
+  const cacheKey = `${cfg.modelName}::${systemPrompt.slice(0, 64)}::${userPrompt}`;
+  const cached = judgeCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const inflight = inflightJudge.get(cacheKey);
+  if (inflight) return inflight;
 
   const isAnthropic =
     cfg.modelBaseUrl.includes('anthropic') ||
@@ -116,11 +126,19 @@ async function callPrecisionModelJson(
     return extractFirstJsonObject(textOut);
   };
 
-  try {
-    return await sendOnce(!isAnthropic);
-  } catch {
-    return null;
-  }
+  const task = (async () => {
+    try {
+      const out = await sendOnce(!isAnthropic);
+      if (out) judgeCache.set(cacheKey, out);
+      return out;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    if (inflightJudge.get(cacheKey) === task) inflightJudge.delete(cacheKey);
+  });
+  inflightJudge.set(cacheKey, task);
+  return task;
 }
 
 /**

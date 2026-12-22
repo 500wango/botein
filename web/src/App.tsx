@@ -1,42 +1,186 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ChartBar,
+  CheckCircle,
+  Command,
   Database,
   Factory,
+  Keyboard,
   Lightning,
   Target,
+  WarningCircle,
+  X,
 } from '@phosphor-icons/react';
-import { api, type SessionState } from './api';
-import { AuthGate } from './components/AuthGate';
-import { OpportunityDossier } from './components/OpportunityDossier';
-import { FactoryTwin } from './components/FactoryTwin';
-import { PipelineAnalytics } from './components/PipelineAnalytics';
-import { SourceHub } from './components/SourceHub';
+import { api, type OpportunityListItem, type SessionState } from './api';
+import { CommandPalette, type TabView } from './components/CommandPalette';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import { invalidateCache } from './lib/cache';
 
-type TabView = 'battlecards' | 'sources' | 'factory' | 'pipeline';
+const loadAuthGate = () => import('./components/AuthGate');
+const loadOpportunityDossier = () => import('./components/OpportunityDossier');
+const loadSourceHub = () => import('./components/SourceHub');
+const loadFactoryTwin = () => import('./components/FactoryTwin');
+const loadPipelineAnalytics = () => import('./components/PipelineAnalytics');
 
-const NAV: Array<{ id: TabView; label: string; icon: typeof Target }> = [
-  { id: 'battlecards', label: '档案', icon: Target },
-  { id: 'sources', label: '数据源', icon: Database },
-  { id: 'factory', label: '工厂', icon: Factory },
-  { id: 'pipeline', label: '归因', icon: ChartBar },
+const AuthGate = lazy(loadAuthGate);
+const OpportunityDossier = lazy(loadOpportunityDossier);
+const SourceHub = lazy(loadSourceHub);
+const FactoryTwin = lazy(loadFactoryTwin);
+const PipelineAnalytics = lazy(loadPipelineAnalytics);
+
+const PRELOADERS: Record<TabView, () => Promise<unknown>> = {
+  battlecards: loadOpportunityDossier,
+  sources: loadSourceHub,
+  factory: loadFactoryTwin,
+  pipeline: loadPipelineAnalytics,
+};
+
+const NAV: Array<{ id: TabView; label: string; keyHint: string; icon: typeof Target }> = [
+  { id: 'battlecards', label: '档案', keyHint: '1', icon: Target },
+  { id: 'sources', label: '数据源', keyHint: '2', icon: Database },
+  { id: 'factory', label: '工厂', keyHint: '3', icon: Factory },
+  { id: 'pipeline', label: '归因', keyHint: '4', icon: ChartBar },
 ];
+
+const VALID_TABS = new Set<TabView>(['battlecards', 'sources', 'factory', 'pipeline']);
+
+function readInitialTab(): TabView {
+  const hash = window.location.hash.replace(/^#/, '') as TabView;
+  return VALID_TABS.has(hash) ? hash : 'battlecards';
+}
+
+interface ToastMessage {
+  id: number;
+  msg: string;
+  isErr: boolean;
+}
+
+function AppBootSkeleton() {
+  return (
+    <div className="sk-boot-shell" aria-busy="true" aria-label="正在启动 Botein">
+      <div className="sk-boot-rail">
+        <div className="sk" style={{ width: 34, height: 34, borderRadius: 8 }} />
+        <div style={{ height: 14 }} />
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="sk" style={{ width: 46, height: 46, borderRadius: 10 }} />
+        ))}
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+        <div style={{ height: 60, padding: '10px 24px', background: 'var(--paper)', borderBottom: '1px solid var(--rule)', display: 'flex', alignItems: 'center', gap: 14 }}>
+          <div className="sk" style={{ width: 'min(520px, 60%)', height: 38, borderRadius: 10 }} />
+          <div style={{ marginLeft: 'auto', display: 'flex', gap: 12 }}>
+            <div className="sk" style={{ width: 110, height: 18 }} />
+            <div className="sk" style={{ width: 96, height: 18 }} />
+          </div>
+        </div>
+        <div style={{ flex: 1, display: 'grid', gridTemplateColumns: '344px 1fr', minHeight: 0 }}>
+          <div style={{ background: 'var(--paper)', borderRight: '1px solid var(--rule)' }}>
+            {[0, 1, 2, 3, 4].map((i) => (
+              <div key={i} className="sk-queue-row">
+                <div className="sk-row-flex">
+                  <div className="sk" style={{ width: '54%', height: 18 }} />
+                  <div className="sk" style={{ width: 32, height: 22 }} />
+                </div>
+                <div className="sk" style={{ width: '92%', height: 13 }} />
+                <div className="sk" style={{ width: '68%', height: 13 }} />
+              </div>
+            ))}
+          </div>
+          <div className="sk-dossier">
+            <div className="sk" style={{ width: 220, height: 14 }} />
+            <div className="sk" style={{ width: '48%', height: 42, borderRadius: 8 }} />
+            <div className="sk" style={{ width: '78%', height: 18 }} />
+            <div className="sk" style={{ width: '64%', height: 18 }} />
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 14, marginTop: 8 }}>
+              {[0, 1, 2, 3].map((i) => (
+                <div key={i} className="sk" style={{ height: 52, borderRadius: 7 }} />
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ViewLoadingFallback() {
+  return (
+    <div className="page-view">
+      <div className="page-inner" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+        <div className="sk" style={{ width: 180, height: 30, borderRadius: 7 }} />
+        <div className="sk" style={{ width: 320, height: 14 }} />
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 16, marginTop: 10 }}>
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="sk" style={{ height: 84, borderRadius: 8 }} />
+          ))}
+        </div>
+        <div className="sk" style={{ height: 220, borderRadius: 10, marginTop: 6 }} />
+      </div>
+    </div>
+  );
+}
 
 export function App() {
   const [session, setSession] = useState<SessionState | null>(null);
-  const [activeTab, setActiveTab] = useState<TabView>('battlecards');
+  const [activeTab, setActiveTabState] = useState<TabView>(readInitialTab);
   const [selectedOppId, setSelectedOppId] = useState<string | null>(null);
   const [refreshSignal, setRefreshSignal] = useState(0);
+  const [paletteOpps, setPaletteOpps] = useState<OpportunityListItem[]>([]);
 
   const [deepDiveInput, setDeepDiveInput] = useState('');
   const [deepDiving, setDeepDiving] = useState(false);
-  const [toast, setToast] = useState<{ msg: string; isErr: boolean } | null>(null);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
-  const showToast = useCallback((msg: string, isErr = false) => {
-    setToast({ msg, isErr });
-    setTimeout(() => {
-      setToast((cur) => (cur?.msg === msg ? null : cur));
-    }, 5200);
+  const toastIdRef = useRef(0);
+  const toastTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
+  const deepDiveInputRef = useRef<HTMLInputElement>(null);
+
+  const dismissToast = useCallback((id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((cur) => cur.filter((t) => t.id !== id));
+  }, []);
+
+  const showToast = useCallback(
+    (msg: string, isErr = false) => {
+      const id = ++toastIdRef.current;
+      setToasts((cur) => [...cur.slice(-2), { id, msg, isErr }]);
+      const timer = setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((cur) => cur.filter((t) => t.id !== id));
+      }, isErr ? 6500 : 4800);
+      toastTimersRef.current.set(id, timer);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+
+  const setActiveTab = useCallback((tab: TabView) => {
+    setActiveTabState(tab);
+    if (window.location.hash !== `#${tab}`) {
+      window.history.replaceState(null, '', `#${tab}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const hash = window.location.hash.replace(/^#/, '') as TabView;
+      if (VALID_TABS.has(hash)) setActiveTabState(hash);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
   const loadSession = useCallback(async () => {
@@ -51,6 +195,39 @@ export function App() {
   useEffect(() => {
     loadSession();
   }, [loadSession]);
+
+  // Global keyboard shortcuts (⌘K, ?, 1–4)
+  useEffect(() => {
+    if (!session?.authenticated) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setShortcutsOpen(false);
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const editable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable;
+      if (editable || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setShortcutsOpen((v) => !v);
+      } else if (e.key === '1') {
+        setActiveTab('battlecards');
+      } else if (e.key === '2') {
+        setActiveTab('sources');
+      } else if (e.key === '3') {
+        setActiveTab('factory');
+      } else if (e.key === '4') {
+        setActiveTab('pipeline');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [session?.authenticated, setActiveTab]);
 
   async function handleInstantDeepDive(e: FormEvent) {
     e.preventDefault();
@@ -70,6 +247,7 @@ export function App() {
         body: JSON.stringify({ target }),
       });
       setDeepDiveInput('');
+      invalidateCache();
       setRefreshSignal((n) => n + 1);
       if (res.excludedGiant) {
         showToast(
@@ -94,30 +272,48 @@ export function App() {
 
   async function handleLogout() {
     await api('/auth/logout', { method: 'POST' });
+    invalidateCache();
     await loadSession();
   }
 
+  const handleRefreshAll = useCallback(() => {
+    invalidateCache();
+    setRefreshSignal((n) => n + 1);
+    void loadSession();
+    showToast('已刷新工作台缓存与最新数据');
+  }, [loadSession, showToast]);
+
   if (!session) {
-    return <div className="empty-state" style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}>正在启动 Botein…</div>;
+    return <AppBootSkeleton />;
   }
 
   if (!session.authenticated) {
-    return <AuthGate needsSetup={session.needsSetup} onAuthenticated={loadSession} />;
+    return (
+      <Suspense fallback={<AppBootSkeleton />}>
+        <AuthGate needsSetup={session.needsSetup} onAuthenticated={loadSession} />
+      </Suspense>
+    );
   }
 
   const workspace = session.workspace;
   const spent = workspace?.spent_this_month_usd ?? 0;
   const limit = workspace?.monthly_api_budget_usd ?? 0;
-  const today = new Date().toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' });
+  const now = new Date();
+  const formattedDate = `${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const initial = (session.user?.displayName || session.user?.username || 'L').trim().slice(0, 1).toUpperCase();
 
   return (
     <div className="app-shell">
       <nav className="app-rail" aria-label="主导航">
-        <div className="rail-logo" title="Botein">
+        <button
+          type="button"
+          className="rail-logo"
+          title="Botein · 返回商机档案台"
+          onClick={() => setActiveTab('battlecards')}
+        >
           <b>b</b>
           <i />
-        </div>
+        </button>
         <div className="rail-nav">
           {NAV.map((item) => {
             const Icon = item.icon;
@@ -127,6 +323,9 @@ export function App() {
                 key={item.id}
                 type="button"
                 aria-current={active ? 'page' : undefined}
+                title={`${item.label} (快捷键 ${item.keyHint})`}
+                onMouseEnter={() => void PRELOADERS[item.id]()}
+                onFocus={() => void PRELOADERS[item.id]()}
                 onClick={() => setActiveTab(item.id)}
                 className={`rnav${active ? ' active' : ''}`}
               >
@@ -136,25 +335,40 @@ export function App() {
             );
           })}
         </div>
-        <button
-          type="button"
-          className="rail-user"
-          onClick={handleLogout}
-          title={`退出登录 · ${session.user?.displayName || session.user?.username || ''}`}
-          aria-label="退出登录"
-        >
-          {initial}
-        </button>
+        <div className="rail-bottom">
+          <button
+            type="button"
+            className="rail-help-btn"
+            onClick={() => setShortcutsOpen(true)}
+            title="键盘快捷键 (?)"
+            aria-label="键盘快捷键"
+          >
+            <Keyboard size={16} />
+          </button>
+          <button
+            type="button"
+            className="rail-user"
+            onClick={handleLogout}
+            title={`退出登录 · ${session.user?.displayName || session.user?.username || ''}`}
+            aria-label="退出登录"
+          >
+            {initial}
+          </button>
+        </div>
       </nav>
 
       <div className="app-stage">
         <header className="app-topbar">
-          <form className="cmd" onSubmit={handleInstantDeepDive}>
+          <form className={`cmd${deepDiving ? ' is-busy' : ''}`} onSubmit={handleInstantDeepDive}>
             <Lightning size={16} weight="fill" aria-hidden="true" />
             <input
+              ref={deepDiveInputRef}
               type="text"
               value={deepDiveInput}
               onChange={(e) => setDeepDiveInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') (e.target as HTMLInputElement).blur();
+              }}
               placeholder="输入官网域名、Amazon 链接或品牌名，60 秒生成档案"
               aria-label="即时深挖目标"
             />
@@ -162,6 +376,19 @@ export function App() {
               {deepDiving ? '深挖中…' : '开始深挖'}
             </button>
           </form>
+
+          <button
+            type="button"
+            className="cmd-palette-trigger"
+            onClick={() => setPaletteOpen(true)}
+            title="打开全局命令面板 (⌘K / Ctrl+K)"
+            aria-label="打开命令面板"
+          >
+            <Command size={13} />
+            <span className="hide-md">快速跳转</span>
+            <kbd className="kbd">⌘K</kbd>
+          </button>
+
           <div className="top-stats">
             <span className="top-stat hide-md">
               <i className="dot tone-pine" />
@@ -171,42 +398,76 @@ export function App() {
               本月预算 <b className="mono">${spent.toFixed(2)}</b>
               <span className="mono">/ ${limit.toFixed(0)}</span>
             </span>
-            <span className="top-date hide-md">12-{today.slice(-2)}</span>
+            <span className="top-date hide-md">{formattedDate}</span>
           </div>
         </header>
 
         <main className={`app-view${activeTab === 'battlecards' ? ' app-view-desk' : ''}`}>
-          {activeTab === 'battlecards' && (
-            <OpportunityDossier
-              selectedOppId={selectedOppId}
-              onSelectOpp={setSelectedOppId}
-              refreshSignal={refreshSignal}
-              onToast={showToast}
-              onJumpSources={() => setActiveTab('sources')}
-            />
-          )}
-          {activeTab === 'sources' && (
-            <SourceHub
-              onToast={showToast}
-              onDataUpdated={() => setRefreshSignal((n) => n + 1)}
-            />
-          )}
-          {activeTab === 'factory' && <FactoryTwin onToast={showToast} currentUser={session.user} />}
-          {activeTab === 'pipeline' && (
-            <PipelineAnalytics
-              onToast={showToast}
-              onOpenBattlecard={(id) => {
-                setSelectedOppId(id);
-                setActiveTab('battlecards');
-              }}
-            />
-          )}
+          <Suspense fallback={<ViewLoadingFallback />}>
+            {activeTab === 'battlecards' && (
+              <OpportunityDossier
+                selectedOppId={selectedOppId}
+                onSelectOpp={setSelectedOppId}
+                refreshSignal={refreshSignal}
+                onToast={showToast}
+                onJumpSources={() => setActiveTab('sources')}
+                onItemsLoaded={setPaletteOpps}
+              />
+            )}
+            {activeTab === 'sources' && (
+              <SourceHub
+                onToast={showToast}
+                onDataUpdated={() => {
+                  invalidateCache();
+                  setRefreshSignal((n) => n + 1);
+                }}
+              />
+            )}
+            {activeTab === 'factory' && <FactoryTwin onToast={showToast} currentUser={session.user} />}
+            {activeTab === 'pipeline' && (
+              <PipelineAnalytics
+                onToast={showToast}
+                onOpenBattlecard={(id) => {
+                  setSelectedOppId(id);
+                  setActiveTab('battlecards');
+                }}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
 
-      {toast && (
-        <div className="app-toast" role="status" aria-live="polite">
-          <span style={{ color: toast.isErr ? '#F07146' : undefined }}>{toast.msg}</span>
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        opportunities={paletteOpps}
+        onSwitchTab={setActiveTab}
+        onSelectOpp={setSelectedOppId}
+        onFocusDeepDive={() => requestAnimationFrame(() => deepDiveInputRef.current?.focus())}
+        onRefreshAll={handleRefreshAll}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+      />
+
+      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      {toasts.length > 0 && (
+        <div className="toast-stack" role="region" aria-label="系统通知">
+          {toasts.map((t) => (
+            <div key={t.id} className={`toast-item${t.isErr ? ' is-err' : ''}`} role="status" aria-live="polite">
+              <span className="toast-icon" aria-hidden="true">
+                {t.isErr ? <WarningCircle size={15} weight="fill" /> : <CheckCircle size={15} weight="fill" />}
+              </span>
+              <span className="toast-msg">{t.msg}</span>
+              <button
+                type="button"
+                className="toast-close"
+                onClick={() => dismissToast(t.id)}
+                aria-label="关闭通知"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ))}
         </div>
       )}
     </div>

@@ -1,6 +1,7 @@
 import type pg from 'pg';
 import { getConfig, unsealSecret } from '../config.ts';
 import { canSpendBudget, reconcileReservedBudget, reserveBudget } from '../connectors/dataforseo.ts';
+import { Semaphore, TtlLruCache } from './concurrency.ts';
 
 const AISA_MCP_URL = 'https://mcp.aisa.one/mcp';
 
@@ -22,30 +23,55 @@ export interface AisaToolCallResult<T = unknown> {
   estimatedUsd: number;
   reason?: 'NO_KEY' | 'INSUFFICIENT_BALANCE' | 'BUDGET_LIMIT' | 'QUOTE_FAILED' | 'EXEC_FAILED' | 'NETWORK_ERROR';
   error?: string;
+  fromCache?: boolean;
 }
 
-// Short in-memory circuit breaker so 402 / empty-wallet calls immediately fall back to official keys
-let aisaInsufficientUntil = 0;
+// Per-key circuit breakers & bounded TTL-LRU caches so paid AIsa tools never double-bill or leak across tenants
+const aisaInsufficientByKey = new Map<string, number>();
+const aisaKeyCache = new TtlLruCache<string, string>(64, 60_000);
+const aisaToolCache = new TtlLruCache<string, AisaToolCallResult<unknown>>(1000, 20 * 60_000);
+const inflightAisaCalls = new Map<string, Promise<AisaToolCallResult<unknown>>>();
+const aisaConcurrencySem = new Semaphore(6);
 let cachedAccountStatus: { keyHash: string; fetchedAt: number; status: AisaAccountStatus } | null = null;
 
+function keyScope(apiKey?: string): string {
+  const clean = String(apiKey || '').trim();
+  return clean ? clean.slice(0, 16) : '__default__';
+}
+
 export function resetAisaGatewayStateForTests(): void {
-  aisaInsufficientUntil = 0;
+  aisaInsufficientByKey.clear();
+  aisaKeyCache.clear();
+  aisaToolCache.clear();
+  inflightAisaCalls.clear();
   cachedAccountStatus = null;
 }
 
-export function isAisaInBalanceCooldown(): boolean {
-  return Date.now() < aisaInsufficientUntil;
+export function isAisaInBalanceCooldown(apiKey?: string): boolean {
+  const now = Date.now();
+  if (apiKey) {
+    return now < (aisaInsufficientByKey.get(keyScope(apiKey)) || 0);
+  }
+  // Backwards-compatible check when no key passed
+  for (const until of aisaInsufficientByKey.values()) {
+    if (now < until) return true;
+  }
+  return false;
 }
 
-function markAisaInsufficientBalance(cooldownMs = 5 * 60_000): void {
-  aisaInsufficientUntil = Date.now() + cooldownMs;
+function markAisaInsufficientBalance(cooldownMs = 5 * 60_000, apiKey?: string): void {
+  aisaInsufficientByKey.set(keyScope(apiKey), Date.now() + cooldownMs);
 }
 
 /**
  * Resolve AIsa API key from DB (`DATAFORSEO_AMAZON` saved credentials when Bearer `sk-aisa-...`) or `.env` `AISA_API_KEY`.
  */
 export async function getAisaApiKey(pool: pg.Pool, workspaceId: string): Promise<string> {
+  const cached = aisaKeyCache.get(workspaceId);
+  if (cached !== undefined) return cached;
+
   const cfg = getConfig();
+  let resolved = cfg.aisaApiKey;
   try {
     const row = (
       await pool.query<{ credentials_enc: string }>(
@@ -56,12 +82,13 @@ export async function getAisaApiKey(pool: pg.Pool, workspaceId: string): Promise
     if (row?.credentials_enc) {
       const parsed = JSON.parse(unsealSecret(row.credentials_enc)) as Record<string, string>;
       const saved = (parsed.aisa_api_key || parsed.aisaApiKey || parsed.api_key || parsed.apiKey || '').trim();
-      if (saved && (/^sk-aisa/i.test(saved) || !parsed.login)) return saved;
+      if (saved && (/^sk-aisa/i.test(saved) || !parsed.login)) resolved = saved;
     }
   } catch {
     // ignore malformed DB credentials
   }
-  return cfg.aisaApiKey;
+  aisaKeyCache.set(workspaceId, resolved);
+  return resolved;
 }
 
 async function rawMcpToolCall(
@@ -88,10 +115,36 @@ async function rawMcpToolCall(
     }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const body = (await res.json().catch(() => ({}))) as {
+  const rawText = await res.text().catch(() => '');
+  let body: {
     error?: { message?: string; code?: number };
     result?: { content?: Array<{ text?: string }>; isError?: boolean };
-  };
+  } = {};
+  if (rawText) {
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/event-stream') || rawText.trimStart().startsWith('data:')) {
+      // Parse last JSON data frame from SSE response
+      const dataLines = rawText
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trim())
+        .filter((l) => l && l !== '[DONE]');
+      for (let i = dataLines.length - 1; i >= 0; i--) {
+        try {
+          body = JSON.parse(dataLines[i]);
+          break;
+        } catch {
+          // try earlier frame
+        }
+      }
+    } else {
+      try {
+        body = JSON.parse(rawText);
+      } catch {
+        body = {};
+      }
+    }
+  }
   const text = body?.result?.content?.map((c) => c.text || '').join('\n') || '';
   let parsed: unknown = null;
   if (text) {
@@ -151,9 +204,9 @@ export async function getAisaAccountStatus(apiKey: string, forceRefresh = false)
       ...(data?.errors?.length ? { error: data.errors[0]?.message || '账户查询异常' } : {}),
     };
     if (status.ok && status.availableUsd < 0.005) {
-      markAisaInsufficientBalance(2 * 60_000);
+      markAisaInsufficientBalance(2 * 60_000, cleanKey);
     } else if (status.ok && status.availableUsd >= 0.02) {
-      aisaInsufficientUntil = 0;
+      aisaInsufficientByKey.delete(keyScope(cleanKey));
     }
     cachedAccountStatus = { keyHash: keyTag, fetchedAt: Date.now(), status };
     return status;
@@ -182,14 +235,23 @@ export async function executeAisaTool<T = Record<string, unknown>>(
   connectorTypeForBudget: string,
   toolName: string,
   args: Record<string, unknown>,
-  options: { maxCostUsd: number; timeoutMs?: number } = { maxCostUsd: 0.05 },
+  options: { maxCostUsd: number; timeoutMs?: number; bypassCache?: boolean } = { maxCostUsd: 0.05 },
 ): Promise<AisaToolCallResult<T>> {
   const cleanKey = apiKey.trim();
   if (!cleanKey) {
     return { ok: false, data: null, chargedUsd: 0, estimatedUsd: 0, reason: 'NO_KEY' };
   }
-  if (isAisaInBalanceCooldown()) {
+  if (isAisaInBalanceCooldown(cleanKey)) {
     return { ok: false, data: null, chargedUsd: 0, estimatedUsd: 0, reason: 'INSUFFICIENT_BALANCE' };
+  }
+
+  // Deduplicate & cache identical tool calls (positive & negative results) so repeated syncs never double-bill
+  const reqCacheKey = `${workspaceId}::${toolName}::${JSON.stringify(args)}`;
+  if (!options.bypassCache) {
+    const cached = aisaToolCache.get(reqCacheKey);
+    if (cached) return { ...(cached as AisaToolCallResult<T>), chargedUsd: 0, fromCache: true };
+    const inflight = inflightAisaCalls.get(reqCacheKey);
+    if (inflight) return inflight as Promise<AisaToolCallResult<T>>;
   }
 
   // Only short-circuit if we ALREADY have a fresh cached balance showing empty wallet (never block on extra /account RTT)
@@ -201,7 +263,7 @@ export async function executeAisaTool<T = Record<string, unknown>>(
     cachedAccountStatus.status.ok &&
     cachedAccountStatus.status.availableUsd < 0.002
   ) {
-    markAisaInsufficientBalance(3 * 60_000);
+    markAisaInsufficientBalance(3 * 60_000, cleanKey);
     return { ok: false, data: null, chargedUsd: 0, estimatedUsd: 0, reason: 'INSUFFICIENT_BALANCE', error: 'AIsa 账户余额不足' };
   }
 
@@ -210,176 +272,206 @@ export async function executeAisaTool<T = Record<string, unknown>>(
     return { ok: false, data: null, chargedUsd: 0, estimatedUsd: 0, reason: 'BUDGET_LIMIT' };
   }
 
-  const callId = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const runExec = (): Promise<AisaToolCallResult<T>> =>
+    aisaConcurrencySem.run(async () => {
+      const callId = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
-  // 1. Free batch_quote to validate schema, obtain session_id, and check exact max price
-  let sessionId: string | undefined;
-  let estimatedUsd = maxReserve;
-  try {
-    const quoteResp = await rawMcpToolCall(
-      cleanKey,
-      'batch_quote',
-      {
-        calls: [{ call_id: callId, tool: toolName, arguments: args }],
-      },
-      12_000,
-    );
-    const quoteJson = quoteResp.json as {
-      session_id?: string;
-      error_count?: number;
-      auto_execute_eligible?: boolean;
-      results?: Array<{
-        call_id?: string;
-        ok?: boolean;
-        error?: { message?: string; code?: string };
-        data?: { estimated_cost_micros_usd?: number; max_cost_micros_usd?: number };
-      }>;
-    };
-    if (
-      quoteResp.status === 402 ||
-      /insufficient\s*(?:balance|funds|credit)|payment\s*required|balance\s*too\s*low/i.test(
-        String(quoteJson?.results?.[0]?.error?.message || ''),
-      )
-    ) {
-      markAisaInsufficientBalance();
-      return { ok: false, data: null, chargedUsd: 0, estimatedUsd: 0, reason: 'INSUFFICIENT_BALANCE' };
-    }
-    const firstQuote = quoteJson?.results?.[0];
-    if (!firstQuote || (quoteJson.error_count && quoteJson.error_count > 0) || firstQuote.error) {
-      return {
-        ok: false,
-        data: null,
-        chargedUsd: 0,
-        estimatedUsd: 0,
-        reason: 'QUOTE_FAILED',
-        error: firstQuote?.error?.message || 'AIsa 报价失败',
-      };
-    }
-    sessionId = quoteJson.session_id;
-    const estMicros = Number(firstQuote.data?.max_cost_micros_usd ?? firstQuote.data?.estimated_cost_micros_usd ?? 0);
-    if (estMicros > 0) {
-      estimatedUsd = estMicros / 1_000_000;
-    }
-    if (estimatedUsd > maxReserve * 1.5) {
-      return {
-        ok: false,
-        data: null,
-        chargedUsd: 0,
-        estimatedUsd,
-        reason: 'BUDGET_LIMIT',
-        error: `AIsa 单次报价 $${estimatedUsd.toFixed(4)} 超过上限 $${maxReserve.toFixed(4)}`,
-      };
-    }
-  } catch (err) {
-    return {
-      ok: false,
-      data: null,
-      chargedUsd: 0,
-      estimatedUsd: 0,
-      reason: 'NETWORK_ERROR',
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-
-  // Reserve workspace budget before executing billable call
-  const reserved = await reserveBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd);
-  if (!reserved) {
-    return { ok: false, data: null, chargedUsd: 0, estimatedUsd, reason: 'BUDGET_LIMIT' };
-  }
-
-  // 2. Execute via batch_use
-  try {
-    const execResp = await rawMcpToolCall(
-      cleanKey,
-      'batch_use',
-      {
-        ...(sessionId ? { session_id: sessionId } : {}),
-        calls: [{ call_id: callId, tool: toolName, arguments: args }],
-      },
-      options.timeoutMs ?? 28_000,
-    );
-
-    if (execResp.status === 402) {
-      await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, 0);
-      markAisaInsufficientBalance();
-      cachedAccountStatus = null;
-      return { ok: false, data: null, chargedUsd: 0, estimatedUsd, reason: 'INSUFFICIENT_BALANCE' };
-    }
-
-    const execJson = execResp.json as {
-      error_count?: number;
-      total_charged_micros_usd?: number;
-      total_customer_cost_micros_usd?: number;
-      results?: Array<{
-        call_id?: string;
-        ok?: boolean;
-        successful?: boolean;
-        status?: string;
-        http_status?: number;
-        upstream_status?: number;
-        charged_micros_usd?: number;
-        customer_cost_micros_usd?: number;
-        charged_usd?: number;
-        cost_usd?: number;
-        data?: T;
-        body?: T;
-        result?: T;
-        error?: { message?: string; code?: string; status?: number };
-      }>;
-    };
-
-    const item = execJson?.results?.[0];
-    const chargedMicros = Number(
-      item?.customer_cost_micros_usd ??
-        item?.charged_micros_usd ??
-        execJson?.total_customer_cost_micros_usd ??
-        execJson?.total_charged_micros_usd ??
-        NaN,
-    );
-    let actualCharged = Number.isFinite(chargedMicros)
-      ? chargedMicros / 1_000_000
-      : Number.isFinite(Number(item?.charged_usd ?? item?.cost_usd))
-        ? Number(item?.charged_usd ?? item?.cost_usd)
-        : estimatedUsd;
-
-    const statusCode = item?.upstream_status ?? item?.http_status;
-    if (!item || item.error || item.ok === false || item.successful === false || (statusCode && statusCode >= 400)) {
-      const errMsg = item?.error?.message || `HTTP ${statusCode || execResp.status}`;
-      if (
-        statusCode === 402 ||
-        item?.error?.status === 402 ||
-        /insufficient\s*(?:balance|funds|credit)|payment\s*required|balance\s*too\s*low/i.test(errMsg)
-      ) {
-        markAisaInsufficientBalance();
-        cachedAccountStatus = null;
-        await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, 0);
-        return { ok: false, data: null, chargedUsd: 0, estimatedUsd, reason: 'INSUFFICIENT_BALANCE', error: errMsg };
+      // 1. Free batch_quote to validate schema, obtain session_id, and check exact max price
+      let sessionId: string | undefined;
+      let estimatedUsd = maxReserve;
+      try {
+        const quoteResp = await rawMcpToolCall(
+          cleanKey,
+          'batch_quote',
+          {
+            calls: [{ call_id: callId, tool: toolName, arguments: args }],
+          },
+          12_000,
+        );
+        const quoteJson = quoteResp.json as {
+          session_id?: string;
+          error_count?: number;
+          auto_execute_eligible?: boolean;
+          results?: Array<{
+            call_id?: string;
+            ok?: boolean;
+            error?: { message?: string; code?: string };
+            data?: { estimated_cost_micros_usd?: number; max_cost_micros_usd?: number };
+          }>;
+        };
+        if (
+          quoteResp.status === 402 ||
+          /insufficient\s*(?:balance|funds|credit)|payment\s*required|balance\s*too\s*low/i.test(
+            String(quoteJson?.results?.[0]?.error?.message || ''),
+          )
+        ) {
+          markAisaInsufficientBalance(5 * 60_000, cleanKey);
+          return { ok: false, data: null, chargedUsd: 0, estimatedUsd: 0, reason: 'INSUFFICIENT_BALANCE' };
+        }
+        const firstQuote = quoteJson?.results?.[0];
+        if (!firstQuote || (quoteJson.error_count && quoteJson.error_count > 0) || firstQuote.error) {
+          return {
+            ok: false,
+            data: null,
+            chargedUsd: 0,
+            estimatedUsd: 0,
+            reason: 'QUOTE_FAILED',
+            error: firstQuote?.error?.message || 'AIsa 报价失败',
+          };
+        }
+        sessionId = quoteJson.session_id;
+        const estMicros = Number(firstQuote.data?.max_cost_micros_usd ?? firstQuote.data?.estimated_cost_micros_usd ?? 0);
+        if (estMicros > 0) {
+          estimatedUsd = estMicros / 1_000_000;
+        }
+        if (estimatedUsd > maxReserve * 1.15) {
+          return {
+            ok: false,
+            data: null,
+            chargedUsd: 0,
+            estimatedUsd,
+            reason: 'BUDGET_LIMIT',
+            error: `AIsa 单次报价 $${estimatedUsd.toFixed(4)} 超过上限 $${maxReserve.toFixed(4)}`,
+          };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          data: null,
+          chargedUsd: 0,
+          estimatedUsd: 0,
+          reason: 'NETWORK_ERROR',
+          error: err instanceof Error ? err.message : String(err),
+        };
       }
-      await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, Number.isFinite(chargedMicros) ? actualCharged : 0);
-      return { ok: false, data: null, chargedUsd: Number.isFinite(chargedMicros) ? actualCharged : 0, estimatedUsd, reason: 'EXEC_FAILED', error: errMsg };
-    }
 
-    const payload = (item.data ?? item.body ?? item.result ?? null) as T | null;
-    if (!Number.isFinite(chargedMicros) && payload && typeof payload === 'object') {
-      // task_people.* fixed_success charges $0 on not_found
-      const st = String((payload as Record<string, unknown>).status || '').toLowerCase();
-      if (st === 'not_found') actualCharged = 0;
-    }
+      // Reserve workspace budget before executing billable call
+      const reserved = await reserveBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd);
+      if (!reserved) {
+        return { ok: false, data: null, chargedUsd: 0, estimatedUsd, reason: 'BUDGET_LIMIT' };
+      }
 
-    await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, actualCharged);
-    if (actualCharged > 0) cachedAccountStatus = null;
-    return { ok: true, data: payload, chargedUsd: actualCharged, estimatedUsd };
-  } catch (err) {
-    await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, 0);
-    return {
-      ok: false,
-      data: null,
-      chargedUsd: 0,
-      estimatedUsd,
-      reason: 'NETWORK_ERROR',
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
+      // 2. Execute via batch_use
+      try {
+        const execResp = await rawMcpToolCall(
+          cleanKey,
+          'batch_use',
+          {
+            ...(sessionId ? { session_id: sessionId } : {}),
+            calls: [{ call_id: callId, tool: toolName, arguments: args }],
+          },
+          options.timeoutMs ?? 28_000,
+        );
+
+        if (execResp.status === 402) {
+          await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, 0);
+          markAisaInsufficientBalance(5 * 60_000, cleanKey);
+          cachedAccountStatus = null;
+          return { ok: false, data: null, chargedUsd: 0, estimatedUsd, reason: 'INSUFFICIENT_BALANCE' };
+        }
+
+        const execJson = execResp.json as {
+          error_count?: number;
+          total_charged_micros_usd?: number;
+          total_customer_cost_micros_usd?: number;
+          results?: Array<{
+            call_id?: string;
+            ok?: boolean;
+            successful?: boolean;
+            status?: string;
+            http_status?: number;
+            upstream_status?: number;
+            charged_micros_usd?: number;
+            customer_cost_micros_usd?: number;
+            charged_usd?: number;
+            cost_usd?: number;
+            data?: T;
+            body?: T;
+            result?: T;
+            error?: { message?: string; code?: string; status?: number };
+          }>;
+        };
+
+        const item = execJson?.results?.[0];
+        const chargedMicros = Number(
+          item?.customer_cost_micros_usd ??
+            item?.charged_micros_usd ??
+            execJson?.total_customer_cost_micros_usd ??
+            execJson?.total_charged_micros_usd ??
+            NaN,
+        );
+        let actualCharged = Number.isFinite(chargedMicros)
+          ? chargedMicros / 1_000_000
+          : Number.isFinite(Number(item?.charged_usd ?? item?.cost_usd))
+            ? Number(item?.charged_usd ?? item?.cost_usd)
+            : estimatedUsd;
+
+        const statusCode = item?.upstream_status ?? item?.http_status;
+        if (!item || item.error || item.ok === false || item.successful === false || (statusCode && statusCode >= 400)) {
+          const errMsg = item?.error?.message || `HTTP ${statusCode || execResp.status}`;
+          if (
+            statusCode === 402 ||
+            item?.error?.status === 402 ||
+            /insufficient\s*(?:balance|funds|credit)|payment\s*required|balance\s*too\s*low/i.test(errMsg)
+          ) {
+            markAisaInsufficientBalance(5 * 60_000, cleanKey);
+            cachedAccountStatus = null;
+            await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, 0);
+            return { ok: false, data: null, chargedUsd: 0, estimatedUsd, reason: 'INSUFFICIENT_BALANCE', error: errMsg };
+          }
+          await reconcileReservedBudget(
+            pool,
+            workspaceId,
+            connectorTypeForBudget,
+            estimatedUsd,
+            Number.isFinite(chargedMicros) ? actualCharged : 0,
+          );
+          return {
+            ok: false,
+            data: null,
+            chargedUsd: Number.isFinite(chargedMicros) ? actualCharged : 0,
+            estimatedUsd,
+            reason: 'EXEC_FAILED',
+            error: errMsg,
+          };
+        }
+
+        const payload = (item.data ?? item.body ?? item.result ?? null) as T | null;
+        if (!Number.isFinite(chargedMicros) && payload && typeof payload === 'object') {
+          const st = String((payload as Record<string, unknown>).status || '').toLowerCase();
+          if (st === 'not_found') actualCharged = 0;
+        }
+
+        await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, actualCharged);
+        if (actualCharged > 0 && cachedAccountStatus && cachedAccountStatus.keyHash === keyTag) {
+          cachedAccountStatus.status.availableUsd = Math.max(0, cachedAccountStatus.status.availableUsd - actualCharged);
+          cachedAccountStatus.status.usedTodayUsd += actualCharged;
+          cachedAccountStatus.status.lowBalance = cachedAccountStatus.status.availableUsd < 0.5;
+        }
+        const out: AisaToolCallResult<T> = { ok: true, data: payload, chargedUsd: actualCharged, estimatedUsd };
+        if (!options.bypassCache) {
+          aisaToolCache.set(reqCacheKey, out, 20 * 60_000);
+        }
+        return out;
+      } catch (err) {
+        await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, 0);
+        return {
+          ok: false,
+          data: null,
+          chargedUsd: 0,
+          estimatedUsd,
+          reason: 'NETWORK_ERROR',
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    });
+
+  if (options.bypassCache) return runExec();
+  const p = runExec().finally(() => {
+    if (inflightAisaCalls.get(reqCacheKey) === p) inflightAisaCalls.delete(reqCacheKey);
+  });
+  inflightAisaCalls.set(reqCacheKey, p as Promise<AisaToolCallResult<unknown>>);
+  return p;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -421,13 +513,19 @@ export function parseAisaFindWorkEmailResponse(payload: unknown): ParsedAisaWork
   const email = (best?.address || obj.result?.email || '').trim().toLowerCase();
   if (!email || !email.includes('@')) return null;
 
-  const isCatchAll = Boolean(best?.is_catch_all || best?.deliverability === 'catch_all');
+  const rawDeliv = String(best?.deliverability || '').trim().toLowerCase();
+  if (rawDeliv === 'invalid' || rawDeliv === 'undeliverable' || rawDeliv === 'bounced' || rawDeliv === 'disposable') {
+    return null;
+  }
+
+  const isCatchAll = Boolean(best?.is_catch_all || rawDeliv === 'catch_all' || rawDeliv === 'risky' || rawDeliv === 'accept_all');
+  const isExplicitValid = rawDeliv === 'valid' || rawDeliv === 'deliverable' || rawDeliv === 'verified';
   const deliverability: 'DELIVERABLE' | 'CATCH_ALL' | 'MX_VALID' =
-    best?.deliverability === 'valid' && !isCatchAll
+    isExplicitValid && !isCatchAll
       ? 'DELIVERABLE'
       : isCatchAll
         ? 'CATCH_ALL'
-        : 'DELIVERABLE';
+        : 'MX_VALID';
   const rawConf = typeof best?.confidence === 'number' ? (best.confidence <= 1 ? Math.round(best.confidence * 100) : Math.round(best.confidence)) : 0;
   const confidence = deliverability === 'DELIVERABLE' ? Math.max(88, Math.min(98, rawConf || 93)) : Math.max(60, Math.min(78, rawConf || 68));
 
@@ -614,6 +712,7 @@ export function parseAisaTradeContactsResponse(payload: unknown): {
     const department = String(row.department || '').trim().toLowerCase();
     const seniority = String(row.seniority || '').trim().toLowerCase();
     const emailStatus = String(row.email_status || '').trim().toLowerCase();
+    if (emailStatus === 'invalid' || emailStatus === 'bounced' || emailStatus === 'undeliverable') continue;
     const linkedinUrl = String(row.linkedin_url || '').trim();
     const phones = Array.isArray(row.phones) ? row.phones : [];
     const firstPhone =
@@ -629,7 +728,10 @@ export function parseAisaTradeContactsResponse(payload: unknown): {
       department,
       seniority,
       email,
-      deliverability: emailStatus === 'verified' ? 'DELIVERABLE' : 'CATCH_ALL',
+      deliverability:
+        emailStatus === 'verified' || emailStatus === 'valid' || emailStatus === 'deliverable'
+          ? 'DELIVERABLE'
+          : 'CATCH_ALL',
       linkedinUrl,
       phone: firstPhone.trim(),
     });
@@ -712,12 +814,24 @@ export function parseAisaFullEnrichWorkEmailResponse(payload: unknown): ParsedAi
     return null;
   }
   const isCatchAll = rawStatus.includes('CATCH') || rawStatus.includes('RISKY') || rawStatus.includes('ACCEPT_ALL');
+  const isExplicitValid =
+    rawStatus.includes('DELIVERABLE') || rawStatus === 'VALID' || rawStatus === 'VERIFIED' || rawStatus === 'OK';
+  const deliverability: 'DELIVERABLE' | 'CATCH_ALL' | 'MX_VALID' = isCatchAll
+    ? 'CATCH_ALL'
+    : isExplicitValid
+      ? 'DELIVERABLE'
+      : 'MX_VALID';
   return {
     email: rawEmail,
-    deliverability: isCatchAll ? 'CATCH_ALL' : 'DELIVERABLE',
-    confidence: isCatchAll ? 72 : 93,
+    deliverability,
+    confidence: deliverability === 'DELIVERABLE' ? 93 : deliverability === 'CATCH_ALL' ? 72 : 68,
     isCatchAll,
-    note: isCatchAll ? 'AIsa FullEnrich 命中 (Catch-All)' : 'AIsa FullEnrich 15+源实测可直达',
+    note:
+      deliverability === 'DELIVERABLE'
+        ? 'AIsa FullEnrich 15+源实测可直达'
+        : isCatchAll
+          ? 'AIsa FullEnrich 命中 (Catch-All)'
+          : 'AIsa FullEnrich 命中 (待核验)',
   };
 }
 
@@ -771,12 +885,28 @@ export function parseAisaFindymailResponse(payload: unknown): ParsedAisaWorkEmai
     return null;
   }
   const isCatchAll = rawStatus.includes('catch') || rawStatus.includes('risky') || rawStatus.includes('accept_all');
+  const isExplicitValid =
+    contact.verified === true ||
+    data.verified === true ||
+    rawStatus === 'valid' ||
+    rawStatus === 'deliverable' ||
+    rawStatus === 'verified';
+  const deliverability: 'DELIVERABLE' | 'CATCH_ALL' | 'MX_VALID' = isCatchAll
+    ? 'CATCH_ALL'
+    : isExplicitValid
+      ? 'DELIVERABLE'
+      : 'MX_VALID';
   return {
     email: rawEmail,
-    deliverability: isCatchAll ? 'CATCH_ALL' : 'DELIVERABLE',
-    confidence: isCatchAll ? 72 : 93,
+    deliverability,
+    confidence: deliverability === 'DELIVERABLE' ? 93 : deliverability === 'CATCH_ALL' ? 72 : 68,
     isCatchAll,
-    note: isCatchAll ? 'AIsa Findymail 命中 (Catch-All)' : 'AIsa Findymail 高精度核验可直达',
+    note:
+      deliverability === 'DELIVERABLE'
+        ? 'AIsa Findymail 高精度核验可直达'
+        : isCatchAll
+          ? 'AIsa Findymail 命中 (Catch-All)'
+          : 'AIsa Findymail 命中 (待核验)',
   };
 }
 
@@ -901,12 +1031,12 @@ export async function aisaGoogleWebSearch(
     { maxCostUsd: 0.015, timeoutMs: 16_000 },
   );
   if (serpApiRes.ok) {
-    const hits = parseAisaGoogleSearchResponse(serpApiRes.data, limit);
-    if (hits.length > 0) return hits;
+    // When SerpApi succeeded cleanly (even with 0 organic hits), do NOT double-charge Smart Search on a genuine miss
+    return parseAisaGoogleSearchResponse(serpApiRes.data, limit);
   }
-  if (serpApiRes.reason === 'INSUFFICIENT_BALANCE' || isAisaInBalanceCooldown()) return [];
+  if (serpApiRes.reason === 'INSUFFICIENT_BALANCE' || isAisaInBalanceCooldown(apiKey)) return [];
 
-  // 2. AIsa Smart Search fallback (any_search_apis_v1_search_smart)
+  // 2. AIsa Smart Search fallback only when SerpApi errored/failed
   const smartRes = await executeAisaTool(
     pool,
     workspaceId,
@@ -987,20 +1117,24 @@ export async function aisaApolloPeopleSearch(
   workspaceId: string,
   apiKey: string,
   domain: string,
-  _targetTitles: string[],
+  targetTitles: string[],
 ): Promise<{ ok: boolean; people: AisaApolloPerson[]; reason?: AisaToolCallResult['reason'] }> {
+  const args: Record<string, unknown> = {
+    'q_organization_domains_list[]': [domain],
+    'person_seniorities[]': ['owner', 'founder', 'c_suite', 'vp', 'head', 'director'],
+    page: 1,
+    per_page: 8,
+  };
+  if (Array.isArray(targetTitles) && targetTitles.length > 0) {
+    args['person_titles[]'] = targetTitles.slice(0, 12);
+  }
   const res = await executeAisaTool<{ people?: AisaApolloPerson[] }>(
     pool,
     workspaceId,
     apiKey,
     'APOLLO_PEOPLE_WATERFALL',
     'post_apollo_mixed_people_api_search',
-    {
-      'q_organization_domains_list[]': [domain],
-      'person_seniorities[]': ['owner', 'founder', 'c_suite', 'vp', 'head', 'director'],
-      page: 1,
-      per_page: 8,
-    },
+    args,
     { maxCostUsd: 0.025, timeoutMs: 18_000 },
   );
   if (!res.ok || !res.data) return { ok: false, people: [], reason: res.reason };

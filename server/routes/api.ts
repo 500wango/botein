@@ -2,6 +2,7 @@ import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import fs from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import type pg from 'pg';
 import { CATEGORY_LABELS, getConfig, sealSecret, SUPPORTED_CATEGORIES } from '../config.ts';
 import { getAisaAccountStatus, getAisaApiKey } from '../lib/aisa-gateway.ts';
@@ -31,6 +32,27 @@ import {
 
 const COOKIE_NAME = 'botein_v2_session';
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const analyticsRecomputeAt = new Map<string, number>();
+
+interface CachedStaticAsset {
+  mtimeMs: number;
+  etag: string;
+  mime: string;
+  cacheControl: string;
+  raw: Buffer;
+  br: Buffer | null;
+  gz: Buffer | null;
+}
+const staticAssetCache = new Map<string, CachedStaticAsset>();
+const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.css', '.svg', '.json', '.xml', '.txt']);
+
+function pickEncoding(req: IncomingMessage | undefined): 'br' | 'gzip' | null {
+  const raw = String(req?.headers?.['accept-encoding'] || '');
+  if (!raw) return null;
+  if (raw.includes('br')) return 'br';
+  if (raw.includes('gzip')) return 'gzip';
+  return null;
+}
 
 const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
@@ -131,12 +153,32 @@ class HttpError extends Error {
   }
 }
 
-function json(res: ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}) {
-  const body = JSON.stringify(payload);
+function json(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  headers: Record<string, string> = {},
+  req?: IncomingMessage,
+) {
+  const raw = Buffer.from(JSON.stringify(payload), 'utf8');
+  const enc = raw.byteLength >= 1024 ? pickEncoding(req) : null;
+  let body: Buffer = raw;
+  const encHeaders: Record<string, string> = {};
+  if (enc === 'br') {
+    body = brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } });
+    encHeaders['Content-Encoding'] = 'br';
+    encHeaders['Vary'] = 'Accept-Encoding';
+  } else if (enc === 'gzip') {
+    body = gzipSync(raw, { level: 5 });
+    encHeaders['Content-Encoding'] = 'gzip';
+    encHeaders['Vary'] = 'Accept-Encoding';
+  }
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'Content-Length': String(body.byteLength),
     ...SECURITY_HEADERS,
+    ...encHeaders,
     ...headers,
   });
   res.end(body);
@@ -521,6 +563,14 @@ export async function handleApiRequest(
         has_email: url.searchParams.get('has_email') || '',
         q: url.searchParams.get('q') || '',
       };
+      const sortParam = url.searchParams.get('sort') || 'score';
+      const orderBySql =
+        sortParam === 'updated'
+          ? 'o.updated_at DESC, o.total_score DESC'
+          : sortParam === 'rank'
+            ? 'bmr.raw_rank ASC NULLS LAST, o.total_score DESC'
+            : 'o.total_score DESC, o.updated_at DESC';
+
       const { whereSql, params } = buildOpportunitiesFilter(wsId, filters);
 
       const sql = `
@@ -531,62 +581,94 @@ export async function handleApiRequest(
           b.canonical_name AS brand_name, b.normalized_domain, b.website, b.icp_segment, b.hq_country,
           b.estimated_monthly_units, b.storefront_platform, b.discovery_sources,
           sc.title AS solution_title, sc.code AS solution_code,
-          (SELECT bmr.country_code FROM brand_market_rankings bmr WHERE bmr.brand_id = b.id AND bmr.workspace_id = o.workspace_id ORDER BY bmr.raw_rank ASC LIMIT 1) AS ranked_country,
-          (SELECT bmr.raw_rank FROM brand_market_rankings bmr WHERE bmr.brand_id = b.id AND bmr.workspace_id = o.workspace_id ORDER BY bmr.raw_rank ASC LIMIT 1) AS local_market_rank,
-          (SELECT bmr.challenger_rank FROM brand_market_rankings bmr WHERE bmr.brand_id = b.id AND bmr.workspace_id = o.workspace_id ORDER BY bmr.raw_rank ASC LIMIT 1) AS local_challenger_rank,
-          (SELECT bmr.local_origin_status FROM brand_market_rankings bmr WHERE bmr.brand_id = b.id AND bmr.workspace_id = o.workspace_id ORDER BY bmr.raw_rank ASC LIMIT 1) AS local_origin_status,
-          (SELECT count(*)::int FROM brand_skus k WHERE k.brand_id = b.id) AS sku_count,
-          (SELECT count(*)::int FROM customs_shipments cs WHERE cs.brand_id = b.id) AS shipment_count,
-          (SELECT deliverability FROM contacts c WHERE c.brand_id = b.id AND COALESCE(c.rejected_by_user, FALSE) = FALSE AND c.deliverability NOT IN ('INVALID','CS_BLOCKED') AND c.seniority_role <> 'OTHER_IRRELEVANT'
-           ORDER BY (c.deliverability='DELIVERABLE') DESC, (c.seniority_role IN ('FOUNDER','OPS_SUPPLY_CHAIN','SOURCING','PRODUCT_DEV','BUYER')) DESC, (c.email <> '') DESC LIMIT 1) AS best_contact_status,
-          (SELECT signal_type FROM commercial_signals s WHERE s.brand_id = b.id ORDER BY s.severity_score DESC LIMIT 1) AS top_signal_type
+          bmr.country_code AS ranked_country,
+          bmr.raw_rank AS local_market_rank,
+          bmr.challenger_rank AS local_challenger_rank,
+          bmr.local_origin_status AS local_origin_status,
+          COALESCE(sku_agg.cnt, 0)::int AS sku_count,
+          COALESCE(ship_agg.cnt, 0)::int AS shipment_count,
+          bc.deliverability AS best_contact_status,
+          ts.signal_type AS top_signal_type
         FROM opportunities o
         JOIN brands b ON b.id = o.brand_id AND b.workspace_id = o.workspace_id
         LEFT JOIN factory_solution_cards sc ON sc.id = o.matched_solution_card_id
+        LEFT JOIN LATERAL (
+          SELECT r.country_code, r.raw_rank, r.challenger_rank, r.local_origin_status
+          FROM brand_market_rankings r
+          WHERE r.brand_id = b.id AND r.workspace_id = o.workspace_id
+          ORDER BY r.raw_rank ASC
+          LIMIT 1
+        ) bmr ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT count(*)::int AS cnt FROM brand_skus k WHERE k.brand_id = b.id
+        ) sku_agg ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT count(*)::int AS cnt FROM customs_shipments cs WHERE cs.brand_id = b.id
+        ) ship_agg ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT c.deliverability
+          FROM contacts c
+          WHERE c.brand_id = b.id
+            AND COALESCE(c.rejected_by_user, FALSE) = FALSE
+            AND c.deliverability NOT IN ('INVALID','CS_BLOCKED')
+            AND c.seniority_role <> 'OTHER_IRRELEVANT'
+          ORDER BY (c.deliverability='DELIVERABLE') DESC,
+                   (c.seniority_role IN ('FOUNDER','OPS_SUPPLY_CHAIN','SOURCING','PRODUCT_DEV','BUYER')) DESC,
+                   (c.email <> '') DESC
+          LIMIT 1
+        ) bc ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT s.signal_type
+          FROM commercial_signals s
+          WHERE s.brand_id = b.id
+          ORDER BY s.severity_score DESC
+          LIMIT 1
+        ) ts ON TRUE
         WHERE ${whereSql}
-        ORDER BY o.total_score DESC, o.updated_at DESC
+        ORDER BY ${orderBySql}
         LIMIT 120`;
 
-      const rows = (await pool.query(sql, params)).rows;
-
-      // Status tab counts respect active country / segment / category / signal / search filters
       const statusCountFilter = buildOpportunitiesFilter(wsId, { ...filters, status: 'ALL' });
-      const countsRes = await pool.query<{ status: string; n: string }>(
-        `SELECT o.status, count(*)::text AS n
-         FROM opportunities o
-         JOIN brands b ON b.id = o.brand_id AND b.workspace_id = o.workspace_id
-         WHERE ${statusCountFilter.whereSql}
-         GROUP BY o.status`,
-        statusCountFilter.params,
-      );
+      const countryCountFilter = buildOpportunitiesFilter(wsId, { ...filters, country: 'ALL' });
+
+      const [rowsRes, countsRes, countryCountsRes] = await Promise.all([
+        pool.query(sql, params),
+        pool.query<{ status: string; n: string }>(
+          `SELECT o.status, count(*)::text AS n
+           FROM opportunities o
+           JOIN brands b ON b.id = o.brand_id AND b.workspace_id = o.workspace_id
+           WHERE ${statusCountFilter.whereSql}
+           GROUP BY o.status`,
+          statusCountFilter.params,
+        ),
+        pool.query<{ code: string; n: string }>(
+          `WITH filtered_opps AS (
+             SELECT o.id, o.brand_id, UPPER(COALESCE(b.hq_country, 'US')) AS hq_code
+             FROM opportunities o
+             JOIN brands b ON b.id = o.brand_id AND b.workspace_id = o.workspace_id
+             WHERE ${countryCountFilter.whereSql}
+           ),
+           opp_countries AS (
+             SELECT id, hq_code AS code FROM filtered_opps
+             UNION
+             SELECT fo.id, UPPER(bmr.country_code) AS code
+             FROM filtered_opps fo
+             JOIN brand_market_rankings bmr ON bmr.brand_id = fo.brand_id AND bmr.workspace_id = $1
+           )
+           SELECT code, count(DISTINCT id)::text AS n
+           FROM opp_countries
+           GROUP BY code`,
+          countryCountFilter.params,
+        ),
+      ]);
+
       const counts: Record<string, number> = {};
       for (const r of countsRes.rows) counts[r.status] = Number(r.n);
 
-      // Country dropdown counts match the exact active status tab & filters (including brand_market_rankings)
-      const countryCountFilter = buildOpportunitiesFilter(wsId, { ...filters, country: 'ALL' });
-      const countryCountsRes = await pool.query<{ code: string; n: string }>(
-        `WITH filtered_opps AS (
-           SELECT o.id, o.brand_id, UPPER(COALESCE(b.hq_country, 'US')) AS hq_code
-           FROM opportunities o
-           JOIN brands b ON b.id = o.brand_id AND b.workspace_id = o.workspace_id
-           WHERE ${countryCountFilter.whereSql}
-         ),
-         opp_countries AS (
-           SELECT id, hq_code AS code FROM filtered_opps
-           UNION
-           SELECT fo.id, UPPER(bmr.country_code) AS code
-           FROM filtered_opps fo
-           JOIN brand_market_rankings bmr ON bmr.brand_id = fo.brand_id AND bmr.workspace_id = $1
-         )
-         SELECT code, count(DISTINCT id)::text AS n
-         FROM opp_countries
-         GROUP BY code`,
-        countryCountFilter.params,
-      );
       const country_counts: Record<string, number> = {};
       for (const r of countryCountsRes.rows) country_counts[r.code] = Number(r.n);
 
-      json(res, 200, { items: rows, counts, country_counts });
+      json(res, 200, { items: rowsRes.rows, counts, country_counts }, {}, req);
       return true;
     }
 
@@ -633,12 +715,22 @@ export async function handleApiRequest(
       ).rows[0];
       if (!opp) throw new HttpError(404, '商机不存在');
 
-      const brand = (await pool.query('SELECT * FROM brands WHERE id = $1 AND workspace_id = $2', [opp.brand_id, wsId])).rows[0];
-      const skus = (await pool.query('SELECT * FROM brand_skus WHERE brand_id = $1 AND workspace_id = $2 ORDER BY observed_at DESC', [opp.brand_id, wsId])).rows;
-      const shipments = (await pool.query('SELECT * FROM customs_shipments WHERE brand_id = $1 AND workspace_id = $2 ORDER BY arrival_date DESC NULLS LAST', [opp.brand_id, wsId])).rows;
-      const signals = (await pool.query('SELECT * FROM commercial_signals WHERE brand_id = $1 AND workspace_id = $2 ORDER BY severity_score DESC, observed_at DESC', [opp.brand_id, wsId])).rows;
-      const contacts = (
-        await pool.query(
+      const [
+        brandRes,
+        skusRes,
+        shipmentsRes,
+        signalsRes,
+        contactsRes,
+        messagesRes,
+        marketRankingsRes,
+        allCardsRes,
+        senderRes,
+      ] = await Promise.all([
+        pool.query('SELECT * FROM brands WHERE id = $1 AND workspace_id = $2', [opp.brand_id, wsId]),
+        pool.query('SELECT * FROM brand_skus WHERE brand_id = $1 AND workspace_id = $2 ORDER BY observed_at DESC', [opp.brand_id, wsId]),
+        pool.query('SELECT * FROM customs_shipments WHERE brand_id = $1 AND workspace_id = $2 ORDER BY arrival_date DESC NULLS LAST', [opp.brand_id, wsId]),
+        pool.query('SELECT * FROM commercial_signals WHERE brand_id = $1 AND workspace_id = $2 ORDER BY severity_score DESC, observed_at DESC', [opp.brand_id, wsId]),
+        pool.query(
           `SELECT * FROM contacts
            WHERE brand_id = $1 AND workspace_id = $2
              AND COALESCE(rejected_by_user, FALSE) = FALSE
@@ -652,16 +744,24 @@ export async function handleApiRequest(
              COALESCE(confidence_score, 50) DESC,
              created_at ASC`,
           [opp.brand_id, wsId],
-        )
-      ).rows;
-      const messages = (await pool.query('SELECT * FROM outreach_messages WHERE opportunity_id = $1 AND workspace_id = $2 ORDER BY step_number, channel, sent_at DESC NULLS LAST, created_at DESC', [oppId, wsId])).rows;
-      const marketRankings = (
-        await pool.query(
+        ),
+        pool.query(
+          'SELECT * FROM outreach_messages WHERE opportunity_id = $1 AND workspace_id = $2 ORDER BY step_number, channel, sent_at DESC NULLS LAST, created_at DESC',
+          [oppId, wsId],
+        ),
+        pool.query(
           'SELECT * FROM brand_market_rankings WHERE brand_id = $1 AND workspace_id = $2 ORDER BY raw_rank ASC',
           [opp.brand_id, wsId],
-        )
-      ).rows;
-      const allCards = (await pool.query('SELECT * FROM factory_solution_cards WHERE workspace_id = $1 AND active = TRUE ORDER BY code', [wsId])).rows;
+        ),
+        pool.query('SELECT * FROM factory_solution_cards WHERE workspace_id = $1 AND active = TRUE ORDER BY code', [wsId]),
+        pool.query<{ sender_email: string }>(
+          `SELECT sender_email FROM mail_accounts WHERE workspace_id = $1 AND user_id = $2 AND enabled
+             AND last_status IN ('VERIFIED','IMAP_ERROR') ORDER BY updated_at DESC, id LIMIT 1`,
+          [wsId, actor.userId],
+        ),
+      ]);
+
+      const brand = brandRes.rows[0];
       const nearMatches = brand?.normalized_name
         ? (
             await pool.query(
@@ -675,23 +775,25 @@ export async function handleApiRequest(
           ).rows
         : [];
 
-      const sender = await pool.query<{ sender_email: string }>(
-        `SELECT sender_email FROM mail_accounts WHERE workspace_id = $1 AND user_id = $2 AND enabled
-           AND last_status IN ('VERIFIED','IMAP_ERROR') ORDER BY updated_at DESC, id LIMIT 1`, [wsId, actor.userId],
+      json(
+        res,
+        200,
+        {
+          sender_email: senderRes.rows[0]?.sender_email ?? null,
+          opportunity: opp,
+          brand,
+          skus: skusRes.rows,
+          shipments: shipmentsRes.rows,
+          signals: signalsRes.rows,
+          contacts: contactsRes.rows,
+          messages: messagesRes.rows,
+          market_rankings: marketRankingsRes.rows,
+          all_solution_cards: allCardsRes.rows,
+          near_matches: nearMatches,
+        },
+        {},
+        req,
       );
-      json(res, 200, {
-        sender_email: sender.rows[0]?.sender_email ?? null,
-        opportunity: opp,
-        brand,
-        skus,
-        shipments,
-        signals,
-        contacts,
-        messages,
-        market_rankings: marketRankings,
-        all_solution_cards: allCards,
-        near_matches: nearMatches,
-      });
       return true;
     }
 
@@ -1120,18 +1222,29 @@ export async function handleApiRequest(
 
     // 5. Source Hub & Connectors
     if (route === '/sources' && method === 'GET') {
-      const connectors = (
-        await pool.query(
+      const [connectorsRes, aisaKey, runsRes, wsRes] = await Promise.all([
+        pool.query(
           `SELECT id, connector_type, display_name, layer, cost_tier, enabled, schedule_minutes,
                   config, stats, last_sync_at, last_status, last_error,
                   (credentials_enc <> '') AS has_saved_credentials
            FROM source_connectors WHERE workspace_id = $1
            ORDER BY layer ASC, connector_type ASC`,
           [wsId],
-        )
-      ).rows;
+        ),
+        getAisaApiKey(pool, wsId),
+        pool.query(
+          `SELECT * FROM source_sync_runs WHERE workspace_id = $1 ORDER BY started_at DESC LIMIT 25`,
+          [wsId],
+        ),
+        pool.query<{ monthly_api_budget_usd: string; spent_this_month_usd: string }>(
+          'SELECT monthly_api_budget_usd, spent_this_month_usd FROM workspaces WHERE id = $1',
+          [wsId],
+        ),
+      ]);
+      const connectors = connectorsRes.rows;
+      const runs = runsRes.rows;
+      const ws = wsRes.rows[0];
 
-      const aisaKey = await getAisaApiKey(pool, wsId);
       const aisaWallet = await getAisaAccountStatus(aisaKey);
       const aisaActive = Boolean(aisaKey);
       const aisaSupportedTypes = new Set([
@@ -1147,95 +1260,90 @@ export async function handleApiRequest(
       ]);
       const envMap: Record<string, boolean> = {};
 
-      const runs = (
-        await pool.query(
-          `SELECT * FROM source_sync_runs WHERE workspace_id = $1 ORDER BY started_at DESC LIMIT 25`,
-          [wsId],
-        )
-      ).rows;
-
-      const ws = (
-        await pool.query<{ monthly_api_budget_usd: string; spent_this_month_usd: string }>(
-          'SELECT monthly_api_budget_usd, spent_this_month_usd FROM workspaces WHERE id = $1',
-          [wsId],
-        )
-      ).rows[0];
-
-      json(res, 200, {
-        connectors: connectors.map((c) => {
-          const isAisaChannel = aisaSupportedTypes.has(c.connector_type);
-          const viaAisa = aisaActive && isAisaChannel;
-          const hasNonAisaKey = !isAisaChannel && Boolean(c.has_saved_credentials || envMap[c.connector_type]);
-          return {
-            ...c,
-            via_aisa: viaAisa,
-            has_official_key: hasNonAisaKey,
-            env_ready: c.cost_tier === 'FREE' || c.cost_tier === 'HYBRID' || viaAisa || hasNonAisaKey,
-          };
-        }),
-        runs,
-        budget: {
-          monthly_limit_usd: Number(ws?.monthly_api_budget_usd || 150),
-          spent_this_month_usd: Number(ws?.spent_this_month_usd || 0),
+      json(
+        res,
+        200,
+        {
+          connectors: connectors.map((c) => {
+            const isAisaChannel = aisaSupportedTypes.has(c.connector_type);
+            const viaAisa = aisaActive && isAisaChannel;
+            const hasNonAisaKey = !isAisaChannel && Boolean(c.has_saved_credentials || envMap[c.connector_type]);
+            return {
+              ...c,
+              via_aisa: viaAisa,
+              has_official_key: hasNonAisaKey,
+              env_ready: c.cost_tier === 'FREE' || c.cost_tier === 'HYBRID' || viaAisa || hasNonAisaKey,
+            };
+          }),
+          runs,
+          budget: {
+            monthly_limit_usd: Number(ws?.monthly_api_budget_usd || 150),
+            spent_this_month_usd: Number(ws?.spent_this_month_usd || 0),
+          },
+          aisa_wallet: {
+            configured: aisaWallet.configured,
+            ok: aisaWallet.ok,
+            key_prefix: aisaWallet.keyPrefix,
+            available_usd: aisaWallet.availableUsd,
+            used_today_usd: aisaWallet.usedTodayUsd,
+            used_30d_usd: aisaWallet.used30dUsd,
+            low_balance: aisaWallet.lowBalance,
+            error: aisaWallet.error || '',
+          },
         },
-        aisa_wallet: {
-          configured: aisaWallet.configured,
-          ok: aisaWallet.ok,
-          key_prefix: aisaWallet.keyPrefix,
-          available_usd: aisaWallet.availableUsd,
-          used_today_usd: aisaWallet.usedTodayUsd,
-          used_30d_usd: aisaWallet.used30dUsd,
-          low_balance: aisaWallet.lowBalance,
-          error: aisaWallet.error || '',
-        },
-      });
+        {},
+        req,
+      );
       return true;
     }
 
     if (route === '/markets' && method === 'GET') {
-      const ws = (
-        await pool.query<{ supported_markets: string[] }>('SELECT supported_markets FROM workspaces WHERE id = $1', [wsId])
-      ).rows[0];
-      const rankStats = (
-        await pool.query<{ country_code: string; ranked_count: string }>(
+      const [wsRes, rankStatsRes, brandStatsRes] = await Promise.all([
+        pool.query<{ supported_markets: string[] }>('SELECT supported_markets FROM workspaces WHERE id = $1', [wsId]),
+        pool.query<{ country_code: string; ranked_count: string }>(
           `SELECT UPPER(country_code) AS country_code, count(DISTINCT brand_id)::text AS ranked_count
            FROM brand_market_rankings WHERE workspace_id = $1 GROUP BY UPPER(country_code)`,
           [wsId],
-        )
-      ).rows;
-      const brandStats = (
-        await pool.query<{ country_code: string; brand_count: string }>(
+        ),
+        pool.query<{ country_code: string; brand_count: string }>(
           `SELECT UPPER(COALESCE(b.hq_country, 'US')) AS country_code, count(*)::text AS brand_count
            FROM opportunities o JOIN brands b ON b.id = o.brand_id
            WHERE o.workspace_id = $1 AND o.status <> 'DISQUALIFIED'
            GROUP BY UPPER(COALESCE(b.hq_country, 'US'))`,
           [wsId],
-        )
-      ).rows;
-      const rankMap = new Map(rankStats.map((r) => [r.country_code, Number(r.ranked_count)]));
-      const brandMap = new Map(brandStats.map((r) => [r.country_code, Number(r.brand_count)]));
+        ),
+      ]);
+      const ws = wsRes.rows[0];
+      const rankMap = new Map(rankStatsRes.rows.map((r) => [r.country_code, Number(r.ranked_count)]));
+      const brandMap = new Map(brandStatsRes.rows.map((r) => [r.country_code, Number(r.brand_count)]));
 
-      json(res, 200, {
-        supported_markets: ws?.supported_markets || ['US', 'CA'],
-        markets: getAllCountryMarkets().map((m) => ({
-          code: m.code,
-          flag: m.flag,
-          name_zh: m.nameZh,
-          name_en: m.nameEn,
-          region: m.region,
-          region_label_zh: m.regionLabelZh,
-          currency: m.currency,
-          language_code: m.languageCode,
-          language_name_zh: m.languageNameZh,
-          has_amazon: Boolean(m.amazonDomain),
-          amazon_domain: m.amazonDomain,
-          pod_keywords: m.podKeywords,
-          local_retail_domains: m.localRetailDomains,
-          compliance_hook: m.complianceAndClimateHook,
-          ranked_brands: rankMap.get(m.code) || 0,
-          total_brands: brandMap.get(m.code) || 0,
-        })),
-      });
+      json(
+        res,
+        200,
+        {
+          supported_markets: ws?.supported_markets || ['US', 'CA'],
+          markets: getAllCountryMarkets().map((m) => ({
+            code: m.code,
+            flag: m.flag,
+            name_zh: m.nameZh,
+            name_en: m.nameEn,
+            region: m.region,
+            region_label_zh: m.regionLabelZh,
+            currency: m.currency,
+            language_code: m.languageCode,
+            language_name_zh: m.languageNameZh,
+            has_amazon: Boolean(m.amazonDomain),
+            amazon_domain: m.amazonDomain,
+            pod_keywords: m.podKeywords,
+            local_retail_domains: m.localRetailDomains,
+            compliance_hook: m.complianceAndClimateHook,
+            ranked_brands: rankMap.get(m.code) || 0,
+            total_brands: brandMap.get(m.code) || 0,
+          })),
+        },
+        {},
+        req,
+      );
       return true;
     }
 
@@ -1406,9 +1514,22 @@ export async function handleApiRequest(
 
     // 6. Factory Twin, Solution Cards, Mailboxes & Analytics
     if (route === '/factory' && method === 'GET') {
-      const profile = (await pool.query('SELECT * FROM factory_profiles WHERE workspace_id = $1', [wsId])).rows[0];
-      const cards = (await pool.query('SELECT * FROM factory_solution_cards WHERE workspace_id = $1 ORDER BY created_at ASC', [wsId])).rows;
-      json(res, 200, { profile, solution_cards: cards, supported_categories: SUPPORTED_CATEGORIES, category_labels: CATEGORY_LABELS });
+      const [profileRes, cardsRes] = await Promise.all([
+        pool.query('SELECT * FROM factory_profiles WHERE workspace_id = $1', [wsId]),
+        pool.query('SELECT * FROM factory_solution_cards WHERE workspace_id = $1 ORDER BY created_at ASC', [wsId]),
+      ]);
+      json(
+        res,
+        200,
+        {
+          profile: profileRes.rows[0],
+          solution_cards: cardsRes.rows,
+          supported_categories: SUPPORTED_CATEGORIES,
+          category_labels: CATEGORY_LABELS,
+        },
+        {},
+        req,
+      );
       return true;
     }
 
@@ -1556,9 +1677,15 @@ export async function handleApiRequest(
     }
 
     if (route === '/analytics' && method === 'GET') {
-      await recomputeConnectorAttributionStats(pool, wsId);
-      const funnel = (
-        await pool.query(
+      const forceRecompute = url.searchParams.get('refresh') === 'true';
+      const lastAt = analyticsRecomputeAt.get(wsId) || 0;
+      if (forceRecompute || Date.now() - lastAt > 30_000) {
+        await recomputeConnectorAttributionStats(pool, wsId);
+        analyticsRecomputeAt.set(wsId, Date.now());
+      }
+
+      const [funnelRes, brandSegRes, sourceAttrRes, suppressionsRes] = await Promise.all([
+        pool.query(
           `SELECT
             count(*) FILTER (WHERE status <> 'DISQUALIFIED')::int AS total_active,
             count(*) FILTER (WHERE status = 'READY_FOR_BATTLE')::int AS ready_for_battle,
@@ -1570,28 +1697,39 @@ export async function handleApiRequest(
             count(*) FILTER (WHERE status = 'DISQUALIFIED')::int AS disqualified
            FROM opportunities WHERE workspace_id = $1`,
           [wsId],
-        )
-      ).rows[0];
-
-      const excludedGiants = Number(
-        (await pool.query<{ n: string }>("SELECT count(*)::text AS n FROM brands WHERE workspace_id = $1 AND icp_segment = 'EXCLUDED_GIANT'", [wsId])).rows[0].n,
-      );
-      const selfManufacturers = Number(
-        (await pool.query<{ n: string }>("SELECT count(*)::text AS n FROM brands WHERE workspace_id = $1 AND icp_segment = 'SELF_MANUFACTURER'", [wsId])).rows[0].n,
-      );
-
-      const sourceAttribution = (
-        await pool.query(
+        ),
+        pool.query<{ excluded_giants: number; self_manufacturers: number }>(
+          `SELECT
+            count(*) FILTER (WHERE icp_segment = 'EXCLUDED_GIANT')::int AS excluded_giants,
+            count(*) FILTER (WHERE icp_segment = 'SELF_MANUFACTURER')::int AS self_manufacturers
+           FROM brands WHERE workspace_id = $1`,
+          [wsId],
+        ),
+        pool.query(
           'SELECT connector_type, display_name, cost_tier, stats FROM source_connectors WHERE workspace_id = $1 ORDER BY (stats->>\'qualified_opps\')::int DESC',
           [wsId],
-        )
-      ).rows;
+        ),
+        pool.query('SELECT * FROM suppression_list WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 50', [wsId]),
+      ]);
 
-      const suppressions = (
-        await pool.query('SELECT * FROM suppression_list WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 50', [wsId])
-      ).rows;
+      const funnel = funnelRes.rows[0];
+      const segCounts = brandSegRes.rows[0];
 
-      json(res, 200, { funnel: { ...funnel, excluded_giants: excludedGiants, self_manufacturers: selfManufacturers }, sourceAttribution, suppressions });
+      json(
+        res,
+        200,
+        {
+          funnel: {
+            ...funnel,
+            excluded_giants: segCounts?.excluded_giants ?? 0,
+            self_manufacturers: segCounts?.self_manufacturers ?? 0,
+          },
+          sourceAttribution: sourceAttrRes.rows,
+          suppressions: suppressionsRes.rows,
+        },
+        {},
+        req,
+      );
       return true;
     }
 
@@ -1617,21 +1755,47 @@ export async function serveStaticWeb(distDir: string, req: IncomingMessage, res:
       return url.pathname;
     }
   })();
-  const candidate = path.resolve(resolvedDist, decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, ''));
+
+  let candidatePath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+  if (decodedPath === '/favicon.ico') {
+    const svgFallback = path.join(resolvedDist, 'botein-logo-capital.svg');
+    try {
+      await fs.access(svgFallback);
+      candidatePath = 'botein-logo-capital.svg';
+    } catch {
+      res.writeHead(204, SECURITY_HEADERS);
+      res.end();
+      return;
+    }
+  }
+
+  const candidate = path.resolve(resolvedDist, candidatePath);
   let filePath =
     candidate === resolvedDist || candidate.startsWith(resolvedDist + path.sep)
       ? candidate
       : path.join(resolvedDist, 'index.html');
 
+  let stat;
   try {
-    const stat = await fs.stat(filePath);
-    if (stat.isDirectory()) filePath = path.join(filePath, 'index.html');
+    stat = await fs.stat(filePath);
+    if (stat.isDirectory()) {
+      filePath = path.join(filePath, 'index.html');
+      stat = await fs.stat(filePath);
+    }
   } catch {
     filePath = path.join(resolvedDist, 'index.html');
+    try {
+      stat = await fs.stat(filePath);
+    } catch {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS });
+      res.end('Botein Web build not found. Run `npm run build` or `npm run dev:web`.');
+      return;
+    }
   }
 
-  try {
-    const content = await fs.readFile(filePath);
+  let cached = staticAssetCache.get(filePath);
+  if (!cached || cached.mtimeMs !== stat.mtimeMs) {
+    const raw = await fs.readFile(filePath);
     const ext = path.extname(filePath).toLowerCase();
     const mime =
       ext === '.html' ? 'text/html; charset=utf-8'
@@ -1652,14 +1816,47 @@ export async function serveStaticWeb(distDir: string, req: IncomingMessage, res:
         : isHashedAsset
           ? 'public, max-age=31536000, immutable'
           : 'public, max-age=3600';
-    res.writeHead(200, {
-      'Content-Type': mime,
-      'Cache-Control': cacheControl,
+    const etag = `W/"${createHash('sha1').update(raw).digest('base64url').slice(0, 16)}"`;
+    const compressible = COMPRESSIBLE_EXTS.has(ext) && raw.byteLength >= 512;
+    cached = {
+      mtimeMs: stat.mtimeMs,
+      etag,
+      mime,
+      cacheControl,
+      raw,
+      br: compressible ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 6 } }) : null,
+      gz: compressible ? gzipSync(raw, { level: 6 }) : null,
+    };
+    if (staticAssetCache.size > 120) staticAssetCache.clear();
+    staticAssetCache.set(filePath, cached);
+  }
+
+  if (req.headers['if-none-match'] === cached.etag) {
+    res.writeHead(304, {
+      ETag: cached.etag,
+      'Cache-Control': cached.cacheControl,
       ...SECURITY_HEADERS,
     });
-    res.end(content);
-  } catch {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS });
-    res.end('Botein Web build not found. Run `npm run build` or `npm run dev:web`.');
+    res.end();
+    return;
   }
+
+  const enc = pickEncoding(req);
+  const body = enc === 'br' && cached.br ? cached.br : enc === 'gzip' && cached.gz ? cached.gz : cached.raw;
+  const encHeaders: Record<string, string> =
+    body === cached.br
+      ? { 'Content-Encoding': 'br', Vary: 'Accept-Encoding' }
+      : body === cached.gz
+        ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' }
+        : {};
+
+  res.writeHead(200, {
+    'Content-Type': cached.mime,
+    'Cache-Control': cached.cacheControl,
+    ETag: cached.etag,
+    'Content-Length': String(body.byteLength),
+    ...SECURITY_HEADERS,
+    ...encHeaders,
+  });
+  res.end(body);
 }

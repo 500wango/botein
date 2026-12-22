@@ -2,9 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } f
 import {
   Anchor,
   ArrowsClockwise,
-  CheckCircle,
   CloudArrowUp,
-  Coins,
   GlobeHemisphereWest,
   Key,
   ListBullets,
@@ -13,9 +11,9 @@ import {
   Sparkle,
   Target,
   UsersThree,
-  WarningCircle,
 } from '@phosphor-icons/react';
 import { api, type AisaWalletStatus, type MarketConfigView, type SourceConnectorView, type SyncRunView } from '../api';
+import { fetchCached, getCached, invalidateCache } from '../lib/cache';
 
 interface SourceHubProps {
   onToast: (msg: string, isErr?: boolean) => void;
@@ -233,21 +231,35 @@ function formatMetricsZh(metrics: Record<string, unknown> | null | undefined, er
   return parts.length > 0 ? parts.join(' · ') : '同步已完成';
 }
 
+interface SourceHubCacheData {
+  connectors: SourceConnectorView[];
+  runs: SyncRunView[];
+  budget: { monthly_limit_usd: number; spent_this_month_usd: number };
+  aisa_wallet?: AisaWalletStatus;
+  supported_markets: string[];
+  markets: MarketConfigView[];
+}
+
 export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
+  const cachedHub = getCached<SourceHubCacheData>('source-hub');
   const [activeSection, setActiveSection] = useState<HubSection>('contacts');
-  const [connectors, setConnectors] = useState<SourceConnectorView[]>([]);
-  const [runs, setRuns] = useState<SyncRunView[]>([]);
-  const [budget, setBudget] = useState({ monthly_limit_usd: 150, spent_this_month_usd: 0 });
-  const [aisaWallet, setAisaWallet] = useState<AisaWalletStatus>({
-    configured: false,
-    ok: false,
-    key_prefix: '',
-    available_usd: 0,
-    used_today_usd: 0,
-    used_30d_usd: 0,
-    low_balance: false,
-  });
-  const [budgetInput, setBudgetInput] = useState('150');
+  const [loadingHub, setLoadingHub] = useState(!cachedHub);
+  const [refreshingHub, setRefreshingHub] = useState(false);
+  const [connectors, setConnectors] = useState<SourceConnectorView[]>(cachedHub?.connectors || []);
+  const [runs, setRuns] = useState<SyncRunView[]>(cachedHub?.runs || []);
+  const [budget, setBudget] = useState(cachedHub?.budget || { monthly_limit_usd: 150, spent_this_month_usd: 0 });
+  const [aisaWallet, setAisaWallet] = useState<AisaWalletStatus>(
+    cachedHub?.aisa_wallet || {
+      configured: false,
+      ok: false,
+      key_prefix: '',
+      available_usd: 0,
+      used_today_usd: 0,
+      used_30d_usd: 0,
+      low_balance: false,
+    },
+  );
+  const [budgetInput, setBudgetInput] = useState(String(cachedHub?.budget.monthly_limit_usd ?? 150));
   const [editingBudget, setEditingBudget] = useState(false);
 
   const [syncingType, setSyncingType] = useState('');
@@ -282,34 +294,49 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
   } | null>(null);
 
   // Global 63-country Top 10-50 Local Brand Ranking Console state
-  const [markets, setMarkets] = useState<MarketConfigView[]>([]);
+  const [markets, setMarkets] = useState<MarketConfigView[]>(cachedHub?.markets || []);
   const [marketSearch, setMarketSearch] = useState('');
-  const [selectedMarkets, setSelectedMarkets] = useState<string[]>(['US', 'CA', 'EG', 'DZ', 'MA', 'TR', 'ID', 'PH', 'MY', 'SG', 'KR']);
-  const [workspaceMarkets, setWorkspaceMarkets] = useState<string[]>(['US', 'CA']);
-  const initializedMarketsRef = useRef(false);
+  const [marketFilterMode, setMarketFilterMode] = useState<'all' | 'selected' | 'active'>('all');
+  const [selectedMarkets, setSelectedMarkets] = useState<string[]>(
+    cachedHub?.supported_markets?.length ? cachedHub.supported_markets : ['US', 'CA', 'EG', 'DZ', 'MA', 'TR', 'ID', 'PH', 'MY', 'SG', 'KR'],
+  );
+  const [workspaceMarkets, setWorkspaceMarkets] = useState<string[]>(cachedHub?.supported_markets || ['US', 'CA']);
+  const initializedMarketsRef = useRef(Boolean(cachedHub?.supported_markets?.length));
   const [rankMin, setRankMin] = useState(10);
   const [rankMax, setRankMax] = useState(50);
   const [strictRawBand, setStrictRawBand] = useState(false);
   const [savingMarkets, setSavingMarkets] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
+    if (force) setRefreshingHub(true);
     try {
-      const [res, mRes] = await Promise.all([
-        api<{
-          connectors: SourceConnectorView[];
-          runs: SyncRunView[];
-          budget: { monthly_limit_usd: number; spent_this_month_usd: number };
-          aisa_wallet?: AisaWalletStatus;
-        }>('/sources'),
-        api<{ supported_markets: string[]; markets: MarketConfigView[] }>('/markets'),
-      ]);
-      setConnectors(res.connectors);
-      setRuns(res.runs);
-      setBudget(res.budget);
-      if (res.aisa_wallet) setAisaWallet(res.aisa_wallet);
-      setBudgetInput(String(res.budget.monthly_limit_usd));
-      setMarkets(mRes.markets);
-      const activeWsMarkets = mRes.supported_markets || ['US', 'CA'];
+      const merged = await fetchCached<SourceHubCacheData>(
+        'source-hub',
+        async () => {
+          const [res, mRes] = await Promise.all([
+            api<{
+              connectors: SourceConnectorView[];
+              runs: SyncRunView[];
+              budget: { monthly_limit_usd: number; spent_this_month_usd: number };
+              aisa_wallet?: AisaWalletStatus;
+            }>('/sources'),
+            api<{ supported_markets: string[]; markets: MarketConfigView[] }>('/markets'),
+          ]);
+          return {
+            ...res,
+            supported_markets: mRes.supported_markets || ['US', 'CA'],
+            markets: mRes.markets,
+          };
+        },
+        { force, staleTimeMs: 12_000 },
+      );
+      setConnectors(merged.connectors);
+      setRuns(merged.runs);
+      setBudget(merged.budget);
+      if (merged.aisa_wallet) setAisaWallet(merged.aisa_wallet);
+      setBudgetInput(String(merged.budget.monthly_limit_usd));
+      setMarkets(merged.markets);
+      const activeWsMarkets = merged.supported_markets || ['US', 'CA'];
       setWorkspaceMarkets(activeWsMarkets);
       if (!initializedMarketsRef.current && activeWsMarkets.length > 0) {
         initializedMarketsRef.current = true;
@@ -317,18 +344,21 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
       }
     } catch (err) {
       onToast(err instanceof Error ? err.message : '加载数据源失败', true);
+    } finally {
+      setLoadingHub(false);
+      setRefreshingHub(false);
     }
   }, [onToast]);
 
   useEffect(() => {
-    load();
+    void load(false);
   }, [load]);
 
   const runningCount = runs.filter((r) => r.status === 'RUNNING').length;
   useEffect(() => {
     if (runningCount === 0) return;
     const timer = setInterval(async () => {
-      await load();
+      await load(true);
       onDataUpdated();
     }, 3000);
     return () => clearInterval(timer);
@@ -596,15 +626,18 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
 
   const filteredMarkets = useMemo(() => {
     const q = marketSearch.trim().toLowerCase();
-    if (!q) return markets;
-    return markets.filter(
-      (m) =>
+    return markets.filter((m) => {
+      if (marketFilterMode === 'selected' && !selectedMarkets.includes(m.code)) return false;
+      if (marketFilterMode === 'active' && !workspaceMarkets.includes(m.code)) return false;
+      if (!q) return true;
+      return (
         m.name_zh.toLowerCase().includes(q) ||
         m.name_en.toLowerCase().includes(q) ||
         m.code.toLowerCase().includes(q) ||
-        m.region_label_zh.toLowerCase().includes(q),
-    );
-  }, [markets, marketSearch]);
+        m.region_label_zh.toLowerCase().includes(q)
+      );
+    });
+  }, [markets, marketSearch, marketFilterMode, selectedMarkets, workspaceMarkets]);
 
   const pct = Math.min(100, Math.round((budget.spent_this_month_usd / Math.max(1, budget.monthly_limit_usd)) * 100));
   const estMinCost = (selectedMarkets.length * 0.08).toFixed(2);
@@ -738,6 +771,27 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
 
   const budgetLimit = Math.max(1, budget.monthly_limit_usd);
 
+  if (loadingHub) {
+    return (
+      <div className="page-view">
+        <div className="page-inner" aria-busy="true" aria-label="正在加载数据源">
+          <div className="page-head">
+            <div>
+              <h1>数据源</h1>
+              <div className="page-sub">多源买方情报采集 · 免费底座优先 · 付费通道受预算护栏约束</div>
+            </div>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 16, padding: '20px 0' }}>
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i} className="sk" style={{ height: 92, borderRadius: 9 }} />
+            ))}
+          </div>
+          <div className="sk" style={{ height: 260, borderRadius: 10 }} />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="page-view">
       <div className="page-inner">
@@ -747,8 +801,16 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
             <div className="page-sub">多源买方情报采集 · 免费底座优先 · 付费通道受预算护栏约束</div>
           </div>
           <div className="page-actions">
-            <button type="button" onClick={load} className="btn-outline btn-sm">
-              <ArrowsClockwise size={13} /> 刷新状态
+            <button
+              type="button"
+              onClick={() => {
+                invalidateCache('source-hub');
+                void load(true);
+              }}
+              disabled={refreshingHub}
+              className="btn-outline btn-sm"
+            >
+              <ArrowsClockwise size={13} className={refreshingHub ? 'spinning' : ''} /> 刷新状态
             </button>
           </div>
         </div>
@@ -887,7 +949,12 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
               >
                 <Icon size={14} weight={active ? 'fill' : 'regular'} />
                 <span>{tab.label}</span>
-                <span className="badge">{tab.badge}</span>
+                <span className="badge">
+                  {tab.id === 'logs' && runningCount > 0 && (
+                    <i className="pulse-dot tone-vermilion" aria-hidden="true" />
+                  )}
+                  {tab.badge}
+                </span>
               </button>
             );
           })}
@@ -1240,6 +1307,21 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
                   <button type="button" onClick={() => setSelectedMarkets([])} className="btn-ghost btn-xs">
                     清空
                   </button>
+                  <span style={{ color: 'var(--rule-strong)', margin: '0 2px' }}>|</span>
+                  <button
+                    type="button"
+                    onClick={() => setMarketFilterMode((m) => (m === 'selected' ? 'all' : 'selected'))}
+                    className={`region-chip${marketFilterMode === 'selected' ? ' is-active' : ''}`}
+                  >
+                    仅看已选 ({selectedMarkets.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMarketFilterMode((m) => (m === 'active' ? 'all' : 'active'))}
+                    className={`region-chip${marketFilterMode === 'active' ? ' is-active' : ''}`}
+                  >
+                    仅看已激活 ({workspaceMarkets.length})
+                  </button>
                 </div>
 
                 <div className="markets-controls">
@@ -1316,8 +1398,15 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
             <section className="logs-panel">
               <div className="logs-head">
                 <h2><Pulse size={15} style={{ color: 'var(--pine-text)' }} /> 最近数据源运行流水</h2>
-                <button type="button" onClick={load} className="ghost-btn">
-                  <ArrowsClockwise size={12} /> 刷新
+                <button
+                  type="button"
+                  onClick={() => {
+                    invalidateCache('source-hub');
+                    void load(true);
+                  }}
+                  className="ghost-btn"
+                >
+                  <ArrowsClockwise size={12} className={refreshingHub ? 'spinning' : ''} /> 刷新
                 </button>
               </div>
               <div className="logs-body">
@@ -1363,3 +1452,4 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
     </div>
   );
 }
+export default SourceHub;

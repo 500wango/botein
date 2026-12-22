@@ -1,10 +1,15 @@
 import type pg from 'pg';
 import { getConfig, unsealSecret, type ProductCategory } from '../config.ts';
 import { getCountryMarket } from '../lib/country-markets.ts';
+import { mapWithConcurrency } from '../lib/concurrency.ts';
 import {
   clusterReviewDefects,
   detectCategoriesFromText,
   detectGiantParent,
+  detectIndustrialCleaningEntity,
+  detectSelfManufacturer,
+  isGarbageOrGenericBrandName,
+  normalizeCompanyName,
   type ReviewItem,
   upsertBrandEntity,
   upsertSignal,
@@ -391,6 +396,20 @@ export async function enrichBrandAmazonReviews(
   asinOverride?: string,
   countryCode = 'US',
 ): Promise<{ mode: 'AISA_DATAFORSEO' | 'PUBLIC_SERP'; reviewsParsed: number; signalsCreated: number; amazonUrl: string }> {
+  // Freshness guard: skip paying for Amazon reviews if this brand already pulled Amazon review signals within 14 days
+  const freshReviewRow = (
+    await pool.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM commercial_signals
+       WHERE workspace_id = $1 AND brand_id = $2
+         AND dedup_key LIKE 'amz-rev:%'
+         AND observed_at > NOW() - INTERVAL '14 days'`,
+      [workspaceId, brandId],
+    )
+  ).rows[0];
+  if (Number(freshReviewRow?.n || 0) > 0) {
+    return { mode: 'AISA_DATAFORSEO', reviewsParsed: 0, signalsCreated: 0, amazonUrl: '' };
+  }
+
   const creds = await getAisaAmazonCredentials(pool, workspaceId);
   const market = getCountryMarket(countryCode) || getCountryMarket('US')!;
   const amzDomain = market.amazonDomain || 'amazon.com';
@@ -422,7 +441,7 @@ export async function enrichBrandAmazonReviews(
           }>;
         }>(creds, 'merchant/amazon/products/live/advanced', [
           {
-            keyword: market.code === 'US' ? `${brandName} laundry pods OR dishwasher pods OR scent booster` : `${brandName} ${primaryPodKw}`,
+            keyword: market.code === 'US' ? `${brandName} laundry pods` : `${brandName} ${primaryPodKw}`,
             location_code: amzLoc,
             language_code: amzLang,
             se_domain: amzDomain,
@@ -642,6 +661,18 @@ export async function runDataForSeoAmazonRadar(
   const brandIds: string[] = [];
   const errors: string[] = [];
 
+  const uniqueCandidates = new Map<
+    string,
+    {
+      brandName: string;
+      asin: string;
+      title: string;
+      estUnits: number | null;
+      url: string;
+      cat: ProductCategory;
+    }
+  >();
+
   for (const kw of keywords.slice(0, maxKeywords)) {
     if (!(await reserveBudget(pool, workspaceId, 'DATAFORSEO_AMAZON', 0.04))) {
       errors.push('已触发工作区月度 API 预算上限，停止后续付费 Amazon 请求。');
@@ -672,10 +703,16 @@ export async function runDataForSeoAmazonRadar(
         if (rank > 250) continue;
         const brandName = (item.brand || item.title.split(/\s+/)[0] || '').trim();
         if (!brandName || brandName.length < 2 || /^\d/.test(brandName)) continue;
+        if (isGarbageOrGenericBrandName(brandName).isGarbage) continue;
+
+        const normKey = normalizeCompanyName(brandName);
+        if (!normKey || uniqueCandidates.has(normKey)) continue;
 
         discovered++;
         const giant = detectGiantParent(brandName);
-        if (giant.isGiant) {
+        const selfMfg = detectSelfManufacturer(brandName, undefined, item.title);
+        const industrial = detectIndustrialCleaningEntity(brandName, item.title);
+        if (giant.isGiant || selfMfg.isSelfMfg || industrial.isIndustrial) {
           excludedGiants++;
           continue;
         }
@@ -687,36 +724,61 @@ export async function runDataForSeoAmazonRadar(
 
         if (estUnits !== null && estUnits < 200) continue;
 
-        const links = await resolveEntityWebsiteAndLinkedin(brandName, 'laundry home care');
-        const brand = await upsertBrandEntity(pool, workspaceId, {
-          canonicalName: brandName,
-          domain: links.domain,
-          website: links.website,
-          linkedinUrl: links.linkedinUrl,
-          hqCountry: 'US',
-          icpSegment: 'A1_NATIVE',
-          estimatedMonthlyUnits: estUnits,
-          amazonStoreUrl: item.url || `https://www.amazon.com/dp/${item.asin}`,
-          categories: [kw.cat],
-          discoverySource: 'DATAFORSEO_AMAZON',
+        uniqueCandidates.set(normKey, {
+          brandName,
+          asin: item.asin,
+          title: item.title,
+          estUnits,
+          url: item.url || `https://www.amazon.com/dp/${item.asin}`,
+          cat: kw.cat,
         });
-
-        if (links.domain) {
-          await probeStorefrontDomain(pool, workspaceId, links.domain, {
-            discoverySource: 'DATAFORSEO_AMAZON',
-            hintBrandName: brandName,
-          }).catch(() => null);
-        }
-
-        await enrichBrandAmazonReviews(pool, workspaceId, brand.id, brandName, item.asin);
-        qualified++;
-        brandIds.push(brand.id);
       }
     } catch (e) {
       await reconcileReservedBudget(pool, workspaceId, 'DATAFORSEO_AMAZON', 0.04, 0);
       errors.push(`${kw.q}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
+
+  await mapWithConcurrency([...uniqueCandidates.values()], 3, async (cand) => {
+    try {
+      const links = await resolveEntityWebsiteAndLinkedin(cand.brandName, 'laundry home care');
+      let probed = null;
+      if (links.domain) {
+        probed = await probeStorefrontDomain(pool, workspaceId, links.domain, {
+          discoverySource: 'DATAFORSEO_AMAZON',
+          hintBrandName: cand.brandName,
+        }).catch(() => null);
+        if (probed?.excludedGiant) {
+          excludedGiants++;
+          return;
+        }
+      }
+
+      const brand = await upsertBrandEntity(pool, workspaceId, {
+        canonicalName: cand.brandName,
+        domain: links.domain,
+        website: links.website,
+        linkedinUrl: links.linkedinUrl,
+        hqCountry: 'US',
+        icpSegment: 'A1_NATIVE',
+        estimatedMonthlyUnits: cand.estUnits,
+        amazonStoreUrl: cand.url,
+        categories: [cand.cat],
+        discoverySource: 'DATAFORSEO_AMAZON',
+      });
+
+      if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(brand.icpSegment)) {
+        excludedGiants++;
+        return;
+      }
+
+      await enrichBrandAmazonReviews(pool, workspaceId, brand.id, cand.brandName, cand.asin);
+      qualified++;
+      brandIds.push(brand.id);
+    } catch (e) {
+      errors.push(`${cand.brandName}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  });
 
   return { mode: 'AISA_DATAFORSEO', discovered, qualified, excludedGiants, brandIds, errors };
 }

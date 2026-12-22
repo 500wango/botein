@@ -1,35 +1,89 @@
-import { useCallback, useEffect, useState } from 'react';
-import { ChartBar, Prohibit, TrendUp } from '@phosphor-icons/react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ArrowsClockwise, ChartBar, MagnifyingGlass, Prohibit, TrendUp } from '@phosphor-icons/react';
 import { api, type OpportunityListItem, type SourceConnectorView } from '../api';
+import { fetchCached, getCached, invalidateCache } from '../lib/cache';
 
 interface PipelineAnalyticsProps {
   onToast: (msg: string, isErr?: boolean) => void;
   onOpenBattlecard: (oppId: string) => void;
 }
 
-export function PipelineAnalytics({ onToast, onOpenBattlecard }: PipelineAnalyticsProps) {
-  const [funnel, setFunnel] = useState<Record<string, number>>({});
-  const [attribution, setAttribution] = useState<SourceConnectorView[]>([]);
-  const [suppressions, setSuppressions] = useState<Array<{ id: string; email_or_domain: string; reason: string; source: string; created_at: string }>>([]);
-  const [activePipeline, setActivePipeline] = useState<OpportunityListItem[]>([]);
+interface AnalyticsCacheData {
+  funnel: Record<string, number>;
+  sourceAttribution: SourceConnectorView[];
+  suppressions: Array<{ id: string; email_or_domain: string; reason: string; source: string; created_at: string }>;
+  activePipeline: OpportunityListItem[];
+}
 
-  const load = useCallback(async () => {
-    try {
-      const [ana, opps] = await Promise.all([
-        api<{ funnel: Record<string, number>; sourceAttribution: SourceConnectorView[]; suppressions: Array<{ id: string; email_or_domain: string; reason: string; source: string; created_at: string }> }>('/analytics'),
-        api<{ items: OpportunityListItem[] }>('/opportunities?status=FOLLOWUP'),
-      ]);
-      setFunnel(ana.funnel);
-      setAttribution(ana.sourceAttribution);
-      setSuppressions(ana.suppressions);
-      setActivePipeline(opps.items);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '加载转化看板失败', true);
-    }
-  }, [onToast]);
+const STATUS_ZH: Record<string, string> = {
+  FOLLOW_UP_DUE: '待二次跟进 (Step 2)',
+  REPLIED: '已回复',
+  MEETING: '已约会议',
+  SAMPLE: '寄样中',
+  QUOTATION: '已报价',
+  WON: '已成交',
+  LOST: '已输单',
+};
+
+const STAGES: Array<{ id: string; label: string }> = [
+  { id: 'REPLIED', label: '已回复' },
+  { id: 'MEETING', label: '已约会议' },
+  { id: 'SAMPLE', label: '寄样' },
+  { id: 'QUOTATION', label: '报价' },
+  { id: 'WON', label: '成交' },
+  { id: 'LOST', label: '输单' },
+];
+
+export function PipelineAnalytics({ onToast, onOpenBattlecard }: PipelineAnalyticsProps) {
+  const cached = getCached<AnalyticsCacheData>('pipeline-analytics');
+  const [loading, setLoading] = useState(!cached);
+  const [refreshing, setRefreshing] = useState(false);
+  const [funnel, setFunnel] = useState<Record<string, number>>(cached?.funnel || {});
+  const [attribution, setAttribution] = useState<SourceConnectorView[]>(cached?.sourceAttribution || []);
+  const [suppressions, setSuppressions] = useState<AnalyticsCacheData['suppressions']>(cached?.suppressions || []);
+  const [activePipeline, setActivePipeline] = useState<OpportunityListItem[]>(cached?.activePipeline || []);
+  const [pipelineSearch, setPipelineSearch] = useState('');
+
+  const load = useCallback(
+    async (force = false) => {
+      if (force) setRefreshing(true);
+      try {
+        const data = await fetchCached<AnalyticsCacheData>(
+          'pipeline-analytics',
+          async () => {
+            const [ana, opps] = await Promise.all([
+              api<{
+                funnel: Record<string, number>;
+                sourceAttribution: SourceConnectorView[];
+                suppressions: AnalyticsCacheData['suppressions'];
+              }>(`/analytics${force ? '?refresh=true' : ''}`),
+              api<{ items: OpportunityListItem[] }>('/opportunities?status=FOLLOWUP'),
+            ]);
+            return {
+              funnel: ana.funnel,
+              sourceAttribution: ana.sourceAttribution,
+              suppressions: ana.suppressions,
+              activePipeline: opps.items,
+            };
+          },
+          { force, staleTimeMs: 20_000 },
+        );
+        setFunnel(data.funnel);
+        setAttribution(data.sourceAttribution);
+        setSuppressions(data.suppressions);
+        setActivePipeline(data.activePipeline);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : '加载转化看板失败', true);
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [onToast],
+  );
 
   useEffect(() => {
-    load();
+    void load(false);
   }, [load]);
 
   async function handleAdvanceStage(oppId: string, status: string, sentiment?: string) {
@@ -38,12 +92,24 @@ export function PipelineAnalytics({ onToast, onOpenBattlecard }: PipelineAnalyti
         method: 'POST',
         body: JSON.stringify({ status, reply_sentiment: sentiment }),
       });
-      await load();
+      invalidateCache();
+      await load(true);
       onToast(sentiment ? '已更新回复分类' : `商机阶段已更新为${STATUS_ZH[status] || status}`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '更新阶段失败', true);
     }
   }
+
+  const filteredPipeline = useMemo(() => {
+    const q = pipelineSearch.trim().toLowerCase();
+    if (!q) return activePipeline;
+    return activePipeline.filter(
+      (item) =>
+        item.brand_name.toLowerCase().includes(q) ||
+        (item.normalized_domain || '').toLowerCase().includes(q) ||
+        (item.primary_source_attribution || '').toLowerCase().includes(q),
+    );
+  }, [activePipeline, pipelineSearch]);
 
   const ready = funnel.ready_for_battle || 0;
   const contacted = funnel.contacted || 0;
@@ -53,23 +119,27 @@ export function PipelineAnalytics({ onToast, onOpenBattlecard }: PipelineAnalyti
   const pctOf = (num: number, den: number) => (den > 0 ? Math.round((num / den) * 1000) / 10 : 0);
   const barWidth = (num: number, base: number) => `${Math.max(4, Math.min(100, base > 0 ? Math.round((num / base) * 100) : 4))}%`;
 
-  const STATUS_ZH: Record<string, string> = {
-    FOLLOW_UP_DUE: '待二次跟进 (Step 2)',
-    REPLIED: '已回复',
-    MEETING: '已约会议',
-    SAMPLE: '寄样中',
-    QUOTATION: '已报价',
-    WON: '已成交',
-    LOST: '已输单',
-  };
-  const STAGES: Array<{ id: string; label: string }> = [
-    { id: 'REPLIED', label: '已回复' },
-    { id: 'MEETING', label: '已约会议' },
-    { id: 'SAMPLE', label: '寄样' },
-    { id: 'QUOTATION', label: '报价' },
-    { id: 'WON', label: '成交' },
-    { id: 'LOST', label: '输单' },
-  ];
+  if (loading) {
+    return (
+      <div className="page-view">
+        <div className="page-inner" aria-busy="true" aria-label="正在加载转化与归因数据">
+          <div className="page-head">
+            <div>
+              <h1>转化与归因</h1>
+              <div className="page-sub">从数据源、门禁到回复与成交，每一步都留在台账里</div>
+            </div>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 16, padding: '20px 0' }}>
+            {[0, 1, 2, 3, 4].map((i) => (
+              <div key={i} className="sk" style={{ height: 64, borderRadius: 8 }} />
+            ))}
+          </div>
+          <div className="sk" style={{ height: 118, borderRadius: 9, marginTop: 12 }} />
+          <div className="sk" style={{ height: 240, borderRadius: 9, marginTop: 24 }} />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="page-view">
@@ -80,7 +150,17 @@ export function PipelineAnalytics({ onToast, onOpenBattlecard }: PipelineAnalyti
             <div className="page-sub">从数据源、门禁到回复与成交，每一步都留在台账里</div>
           </div>
           <div className="page-actions">
-            <button type="button" onClick={load} className="btn-outline btn-sm">刷新数据</button>
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => {
+                invalidateCache('pipeline-analytics');
+                void load(true);
+              }}
+              className="btn-outline btn-sm"
+            >
+              <ArrowsClockwise size={13} className={refreshing ? 'spinning' : ''} /> 刷新数据
+            </button>
           </div>
         </div>
 
@@ -118,7 +198,7 @@ export function PipelineAnalytics({ onToast, onOpenBattlecard }: PipelineAnalyti
             <span className="sec-meta">可发信 → 成交</span>
           </div>
           <div className="funnel-wrap">
-            <div className="funnel" style={{ gridTemplateColumns: 'repeat(5, minmax(112px, 1fr))', minWidth: 620 }}>
+            <div className="funnel">
               <div className="fstep">
                 <div className="fstep-label">可发信高分商机</div>
                 <div className="fstep-num">{ready}</div>
@@ -156,10 +236,24 @@ export function PipelineAnalytics({ onToast, onOpenBattlecard }: PipelineAnalyti
         <section className="pipe-section">
           <div className="sec-head">
             <h2 className="sec-title">已触达与跟进中商机</h2>
-            <span className="sec-meta">{activePipeline.length} 条</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              {activePipeline.length > 3 && (
+                <div className="markets-search">
+                  <MagnifyingGlass size={12} />
+                  <input
+                    type="search"
+                    value={pipelineSearch}
+                    onChange={(e) => setPipelineSearch(e.target.value)}
+                    placeholder="筛品牌或域名"
+                    aria-label="筛选跟进中商机"
+                  />
+                </div>
+              )}
+              <span className="sec-meta">{filteredPipeline.length} 条</span>
+            </div>
           </div>
           {activePipeline.length === 0 ? (
-            <p className="supply-muted">暂无已外发的跟进记录。在「档案」页点击「批准并通过企业邮箱发送」后，商机会自动进入此处追踪回复与打样。</p>
+            <p className="supply-muted">暂无已外发的跟进记录。在「档案」页点击「批准并发送」后，商机会自动进入此处追踪回复与打样。</p>
           ) : (
             <div className="pipeline-table-wrap">
               <div className="table-scroll">
@@ -174,14 +268,14 @@ export function PipelineAnalytics({ onToast, onOpenBattlecard }: PipelineAnalyti
                     </tr>
                   </thead>
                   <tbody>
-                    {activePipeline.map((item) => (
+                    {filteredPipeline.map((item) => (
                       <tr key={item.id}>
                         <td>
                           <button
                             type="button"
                             onClick={() => onOpenBattlecard(item.id)}
                             className="link-pine"
-                            style={{ background: 'none', border: 0, borderBottom: '1px solid rgba(20,84,60,.3)', padding: 0, fontWeight: 600, fontSize: 12.5 }}
+                            style={{ background: 'none', border: 0, borderBottom: '1px solid rgba(19,82,58,.3)', padding: 0, fontWeight: 600, fontSize: 12.5 }}
                           >
                             {item.brand_name}
                           </button>
@@ -325,3 +419,4 @@ export function PipelineAnalytics({ onToast, onOpenBattlecard }: PipelineAnalyti
     </div>
   );
 }
+export default PipelineAnalytics;

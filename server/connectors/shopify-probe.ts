@@ -19,6 +19,7 @@ import {
   upsertSku,
 } from '../lib/entity-gate.ts';
 import { detectBlockedOrThinHtml, isBrowserFetchEnabled, safeBrowserRender } from '../lib/browser-fetch.ts';
+import { mapWithConcurrency } from '../lib/concurrency.ts';
 import { extractHtmlMetadata, htmlToText, safePublicFetch, searchSearxng, type HtmlMetadata } from '../lib/ssrf.ts';
 
 interface ShopifyProduct {
@@ -141,9 +142,14 @@ export async function fetchStorefrontWidgetReviews(
         const htmlBody = res.body.trim().startsWith('{')
           ? String((JSON.parse(res.body) as { widget?: string; html?: string }).widget || (JSON.parse(res.body) as { html?: string }).html || '')
           : res.body;
-        for (const m of htmlBody.matchAll(/jdgm-rev__body[^>]*>([\s\S]*?)<\/div>/gi)) {
-          const text = htmlToText(m[1]).trim();
-          if (text.length > 12) reviews.push({ rating: 2, text, url: fallbackUrl });
+        const revBlocks = htmlBody.split(/jdgm-rev(?:\s|")/i).slice(1);
+        for (const block of revBlocks) {
+          const scoreMatch = block.match(/data-score=["']?([1-5])["']?/i);
+          const rating = scoreMatch ? Number(scoreMatch[1]) : 2;
+          const bodyMatch = block.match(/jdgm-rev__body[^>]*>([\s\S]*?)<\/div>/i);
+          if (!bodyMatch) continue;
+          const text = htmlToText(bodyMatch[1]).trim();
+          if (text.length > 12) reviews.push({ rating, text, url: fallbackUrl });
         }
       }
     } catch {
@@ -254,10 +260,18 @@ export async function enrichBrandPublicReviewPain(
       `(site:reddit.com/r/laundry OR site:reddit.com/r/CleaningTips OR site:reddit.com/r/ZeroWaste OR site:trustpilot.com) "${clean}" ("dissolve" OR "residue" OR "leak" OR "burst" OR "clump" OR "stuck together" OR "zipper")`,
       8,
     );
+    const cleanLower = clean.toLowerCase();
+    const sigTokens = cleanLower
+      .split(/\s+/)
+      .filter((t) => t.length >= 3 && !/^(the|and|for|clean|earth|home|eco|pure|true|new|natural|fresh|care|wash|laundry|soap|co|inc|llc)$/i.test(t));
     const reviews: ReviewItem[] = [];
     for (const h of hits) {
       const txt = `${h.title} ${h.content}`.trim();
-      if (!txt.toLowerCase().includes(clean.toLowerCase().split(' ')[0])) continue;
+      const txtLower = txt.toLowerCase();
+      const brandMatched =
+        txtLower.includes(cleanLower) ||
+        (sigTokens.length > 0 && sigTokens.every((t) => new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(txt)));
+      if (!brandMatched) continue;
       if (
         /(didn'?t\s*dissolve|did\s*not\s*dissolve|not\s*dissolv|doesn'?t\s*dissolve|won'?t\s*dissolve|undissolved|residue|gunk|slimy|burst|leak|popped|clump|stuck\s+together|zipper|child\s+lock|no\s+scent|smells?\s+bad)/i.test(
           txt,
@@ -293,6 +307,9 @@ export async function enrichBrandPublicReviewPain(
 const NON_TARGET_SKU_FORM_FACTOR_RE =
   /\b(scent\s*oil|essential\s*oil|fragrance\s*oil|glass\s*dropper|dropper|wool\s*dryer\s*ball|dryer\s*balls?|liquid\s*(?:laundry\s*)?detergent|bio\s*laundry\s*detergent|hand\s*wash|delicate\s*wash|dish\s*soap|laundry\s*powder|enzyme\s*booster\s*powder|spray|mist|candle|diffuser|beaker|scoop|towel|brush|accessories?|accessory)\b/i;
 
+const HARDWARE_CONTAINER_SKU_RE =
+  /\b(storage\s*(?:container|bin|box|jar|tin|caddy)|holder|organizer|dispenser|canister|acrylic\s*box|glass\s*jar|tin\s*only|empty\s*(?:jar|tin|container|bottle)|lid\s*only|scoop\s*only)\b/i;
+
 /**
  * Strictly classify a storefront SKU by its title & product_type first,
  * only consulting body_html when the title does NOT explicitly declare a non-target form factor
@@ -304,6 +321,9 @@ export function classifyStorefrontSkuCategories(
   bodyHtml = '',
 ): ProductCategory[] {
   const headerText = `${title || ''} ${productType || ''}`.trim();
+  if (HARDWARE_CONTAINER_SKU_RE.test(headerText)) {
+    return [];
+  }
   const headerCats = detectCategoriesFromText(headerText);
   if (headerCats.length > 0) return headerCats;
 
@@ -497,6 +517,41 @@ export async function probeStorefrontDomain(
     products = extractJsonLdProducts(htmlMeta.jsonLdObjects, baseOrigin);
   }
 
+  // Early Giant & Homepage Self-Manufacturer gate BEFORE fetching 10 subpages
+  const prelimBrandName = options.hintBrandName || deriveBrandNameFromHost(domain, htmlMeta.siteName, htmlMeta.title);
+  const prelimCcTld = inferCountryFromCcTld(domain);
+  const prelimCountry =
+    prelimCcTld ||
+    (options.countryHint ? options.countryHint.toUpperCase() : '') ||
+    inferMarketCountry(domain, storeCurrency || null);
+  const prelimGiant = detectGiantParent(prelimBrandName, domain);
+  const prelimSelfMfg = detectSelfManufacturer(prelimBrandName, domain, homepageText);
+  if (prelimGiant.isGiant || prelimSelfMfg.isSelfMfg) {
+    const blocked = await upsertBrandEntity(pool, workspaceId, {
+      canonicalName: prelimBrandName,
+      domain,
+      website: baseOrigin,
+      hqCountry: prelimCountry,
+      icpSegment: prelimGiant.isGiant ? 'EXCLUDED_GIANT' : 'SELF_MANUFACTURER',
+      parentCompany: prelimGiant.parent,
+      storefrontPlatform: platform,
+      discoverySource: options.discoverySource || 'SHOPIFY_STOREFRONT_PROBE',
+      metadata: prelimSelfMfg.isSelfMfg
+        ? { exclusion_reason: prelimSelfMfg.reason, factory_audit_status: 'SELF_MANUFACTURER_CONFIRMED', factory_audited_at: new Date().toISOString() }
+        : {},
+    });
+    return {
+      brandId: blocked.id,
+      domain,
+      brandName: blocked.canonicalName,
+      icpSegment: blocked.icpSegment,
+      skusUpserted: 0,
+      signalsUpserted: 0,
+      contactsFound: 0,
+      excludedGiant: true,
+    };
+  }
+
   // 4. Smart Concurrent Subpage Probing (prioritize real links discovered on homepage, bounded to 4 parallel requests)
   const contactCandidates = [
     ...new Set([
@@ -578,15 +633,18 @@ export async function probeStorefrontDomain(
   const brandNormStem = brandName.toLowerCase().replace(/[^a-z0-9]/g, '');
   const domNormStem = domain.split('.')[0].replace(/[^a-z0-9]/g, '');
   const distinctVendors = new Set(products.map((p) => (p.vendor || '').trim().toLowerCase()).filter(Boolean));
-  const ownProducts =
-    distinctVendors.size >= 4
-      ? products.filter((p) => {
-          const v = (p.vendor || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          if (!v) return true;
-          return v.includes(brandNormStem.slice(0, 5)) || brandNormStem.includes(v.slice(0, 5)) || v.includes(domNormStem.slice(0, 5));
-        })
-      : products;
-  const scopedProducts = ownProducts.length > 0 ? ownProducts : products;
+  const isMultiBrandRetailer = distinctVendors.size >= 4;
+  const ownProducts = isMultiBrandRetailer
+    ? products.filter((p) => {
+        const v = (p.vendor || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (!v) return false;
+        const bKey = brandNormStem.slice(0, Math.min(6, brandNormStem.length));
+        const dKey = domNormStem.slice(0, Math.min(6, domNormStem.length));
+        return (bKey.length >= 3 && (v.includes(bKey) || brandNormStem.includes(v.slice(0, 5)))) || (dKey.length >= 3 && v.includes(dKey));
+      })
+    : products;
+  // Never claim 3rd-party brands' SKUs as own-brand when a multi-brand store has zero own-label products
+  const scopedProducts = isMultiBrandRetailer ? ownProducts : products;
 
   // Classify products & detect A1 vs A2 Adjacent
   const detectedCats = new Set<ProductCategory>();
@@ -614,7 +672,17 @@ export async function probeStorefrontDomain(
     const variants = Array.isArray(prod.variants) ? prod.variants : [];
     const rawPrices = variants.map((v) => Number(v.price)).filter((n) => Number.isFinite(n) && n > 0);
     const rawMinPrice = rawPrices.length ? Math.min(...rawPrices) : null;
-    const minPrice = !storeCurrency || ['USD', 'CAD'].includes(storeCurrency) ? rawMinPrice : null;
+    // Never treat FX-converted or non-USD/CAD currencies (e.g. JPY/KRW/EUR) as USD
+    const minPrice =
+      rawMinPrice === null || storeCurrencyFxConverted
+        ? null
+        : storeCurrency === 'USD'
+          ? rawMinPrice
+          : storeCurrency === 'CAD'
+            ? Number((rawMinPrice * 0.73).toFixed(2))
+            : !storeCurrency && marketCountry === 'US'
+              ? rawMinPrice
+              : null;
     if (minPrice) allPrices.push(minPrice);
 
     const inStock = variants.length ? variants.some((v) => v.available !== false) : true;
@@ -700,6 +768,9 @@ export async function probeStorefrontDomain(
       review_platform: htmlMeta.reviewPlatform || undefined,
       myshopify_domain: htmlMeta.myshopifyDomain || undefined,
       website_verified: true,
+      factory_audit_status: 'CLEAR_NO_OWN_FACTORY',
+      factory_audit_method: 'WEBSITE_SUBPAGES',
+      factory_audited_at: new Date().toISOString(),
       ...(usedBrowserFallback ? { browser_rendered: true } : {}),
     },
   });
@@ -939,7 +1010,7 @@ export async function runShopifyDiscoveryRadar(
         const hay = `${hit.title} ${hit.content}`.toLowerCase();
         if (!/(laundry|detergent|dishwasher|scent\s*booster|pods?|pacs?|sheets?)/i.test(hay)) continue;
         const dom = normalizeDomain(hit.url);
-        if (dom && !isNonBrandDirectoryHost(dom)) {
+        if (dom && !isNonBrandDirectoryHost(dom) && !existingDoms.has(dom)) {
           candidateDomains.add(dom);
         }
       }
@@ -957,10 +1028,11 @@ export async function runShopifyDiscoveryRadar(
   let excludedGiants = 0;
   const brandIds: string[] = [];
 
-  for (const dom of [...candidateDomains].slice(0, maxDomains)) {
+  const targetDomains = [...candidateDomains].slice(0, maxDomains);
+  await mapWithConcurrency(targetDomains, 4, async (dom) => {
     try {
       const outcome = await probeStorefrontDomain(pool, workspaceId, dom, { discoverySource: 'SHOPIFY_STOREFRONT_PROBE' });
-      if (!outcome) continue;
+      if (!outcome) return;
       discovered++;
       if (outcome.excludedGiant) {
         excludedGiants++;
@@ -971,7 +1043,7 @@ export async function runShopifyDiscoveryRadar(
     } catch (e) {
       errors.push(`${dom}: ${e instanceof Error ? e.message : String(e)}`);
     }
-  }
+  });
 
   return { discovered, qualified, excludedGiants, brandIds, errors };
 }

@@ -375,3 +375,19 @@ CREATE TABLE IF NOT EXISTS suppression_list (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (workspace_id, email_or_domain)
 );
+
+-- Performance composite indexes for inbox listing, dossier detail, and sync history
+CREATE INDEX IF NOT EXISTS idx_opportunities_ws_status_score
+  ON opportunities (workspace_id, status, total_score DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_commercial_signals_brand_sev
+  ON commercial_signals (brand_id, severity_score DESC, observed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_brand_skus_brand_obs
+  ON brand_skus (brand_id, observed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_customs_shipments_brand_arr
+  ON customs_shipments (brand_id, arrival_date DESC NULLS LAST);
+CREATE INDEX IF NOT EXISTS idx_contacts_ws_brand
+  ON contacts (workspace_id, brand_id);
+CREATE INDEX IF NOT EXISTS idx_bmr_ws_brand_rank
+  ON brand_market_rankings (workspace_id, brand_id, raw_rank ASC);
+CREATE INDEX IF NOT EXISTS idx_source_sync_runs_ws_started
+  ON source_sync_runs (workspace_id, started_at DESC);

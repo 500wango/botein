@@ -60,6 +60,23 @@ curl -s http://127.0.0.1:3187/api/v2/health
   git pull && docker compose up -d --build
   ```
 
+## CI/CD 推送自动部署（GitHub Actions）
+
+仓库已内置完整的 CI/CD 流水线（[.github/workflows/deploy.yml](.github/workflows/deploy.yml) + [scripts/deploy-remote.sh](scripts/deploy-remote.sh)）：
+
+1. **自动流程**：
+   - 提交 PR 到 `main`：自动运行 TypeScript 检查、Vite 生产打包与 PostgreSQL 16 全量集成测试。
+   - 推送代码到 `main`：先通过完整 CI 门禁，再自动 SSH 登录生产服务器完成 **部署前自动备份数据库 → 拉取精准 Commit（兼容私有仓库）→ BuildKit 增量构建 → 平滑重启 → 健康与前端页双检**；若构建或健康检查失败，自动回滚至上一健康镜像 `botein:rollback`。
+2. **GitHub 仓库 Secrets 配置**（`Settings → Secrets and variables → Actions`）：
+   - `SSH_HOST`：服务器公网 IP 或域名
+   - `SSH_USER`：SSH 登录用户名（如 `root`）
+   - `SSH_PRIVATE_KEY`（推荐）或 `SSH_PASSWORD`：二选一，流水线自动识别
+   - `SSH_PORT`（可选，默认 `22`）
+   - Variables（可选）：`DEPLOY_DIR`（默认 `/opt/botein`）、`DEPLOY_BRANCH`（默认 `main`）
+3. **一键回滚**：
+   - GitHub 页面：`Actions → CI/CD · Test & Auto-Deploy → Run workflow`，填入 `rollback_sha` 即可远程回滚。
+   - 服务器本地：`./scripts/rollback.sh`（秒级切回上一版镜像）或 `./scripts/rollback.sh <commit_sha>`。
+
 ## 本地开发启动
 
 环境要求：Node.js 22.13+、Docker（PostgreSQL 16）。

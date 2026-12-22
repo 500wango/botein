@@ -30,6 +30,7 @@ import {
 } from '../connectors/people-waterfall.ts';
 import { discoverExternalPrSocialContacts, lookupSecFormDForBrand } from '../connectors/sec-edgar.ts';
 import { isBrowserFetchEnabled } from '../lib/browser-fetch.ts';
+import { mapWithConcurrency } from '../lib/concurrency.ts';
 import { cleanDisplayBrandName, normalizeDomain, upsertBrandEntity } from '../lib/entity-gate.ts';
 import {
   auditBrandWebsiteAndFactory,
@@ -46,7 +47,7 @@ export async function recomputeConnectorAttributionStats(pool: pg.Pool, workspac
     [workspaceId],
   );
 
-  for (const conn of connectors.rows) {
+  await mapWithConcurrency(connectors.rows, 6, async (conn) => {
     const type = conn.connector_type;
     const providerHint =
       type === 'APOLLO_PEOPLE_WATERFALL'
@@ -117,7 +118,7 @@ export async function recomputeConnectorAttributionStats(pool: pg.Pool, workspac
       'UPDATE source_connectors SET stats = stats || $2::jsonb, updated_at = NOW() WHERE id = $1',
       [conn.id, JSON.stringify(nextStats)],
     );
-  }
+  });
 }
 
 const AUDIT_FRESHNESS_MS = 7 * 86_400_000;
@@ -258,7 +259,7 @@ export async function finalizeBrandsPipeline(
     const uniqueIds = [...new Set(brandIds)];
     let readyForBattle = 0;
 
-    for (const brandId of uniqueIds) {
+    await mapWithConcurrency(uniqueIds, 4, async (brandId) => {
       const bRes = await pool.query<{
         id: string;
         canonical_name: string;
@@ -273,11 +274,11 @@ export async function finalizeBrandsPipeline(
         [brandId, workspaceId],
       );
       const brand = bRes.rows[0];
-      if (!brand) continue;
+      if (!brand) return;
 
       if (brand.icp_segment === 'EXCLUDED_GIANT' || brand.icp_segment === 'SELF_MANUFACTURER' || brand.icp_segment === 'REJECTED') {
         await recalculateBrandOpportunity(pool, workspaceId, brand.id);
-        continue;
+        return;
       }
 
       // Mandatory dual verification gate: official website authenticity + own-factory / giant ownership audit
@@ -287,38 +288,43 @@ export async function finalizeBrandsPipeline(
       if (audit) {
         brand.normalized_domain = audit.domain || null;
         if (audit.factoryStatus === 'SELF_MANUFACTURER' || audit.factoryStatus === 'EXCLUDED_GIANT') {
-          continue;
+          return;
         }
       }
 
       const displayBrand = cleanDisplayBrandName(brand.canonical_name, brand.normalized_domain);
 
-      if (options.enrichCustoms) {
-        await probePublicCustomsIndex(pool, workspaceId, brand.id, brand.canonical_name, brand.aliases).catch(() => 0);
-      }
-      if (options.enrichAmazon) {
-        await enrichBrandAmazonReviews(pool, workspaceId, brand.id, displayBrand, undefined, brand.hq_country || 'US').catch(() => null);
-      }
-      if (options.enrichPublicPain !== false && brand.icp_segment === 'A1_NATIVE') {
-        await enrichBrandPublicReviewPain(pool, workspaceId, brand.id, displayBrand).catch(() => 0);
-      }
+      // Run independent per-brand enrichments in parallel
+      await Promise.all([
+        options.enrichCustoms
+          ? probePublicCustomsIndex(pool, workspaceId, brand.id, brand.canonical_name, brand.aliases).catch(() => 0)
+          : Promise.resolve(0),
+        options.enrichAmazon
+          ? enrichBrandAmazonReviews(pool, workspaceId, brand.id, displayBrand, undefined, brand.hq_country || 'US').catch(() => null)
+          : Promise.resolve(null),
+        options.enrichPublicPain !== false && brand.icp_segment === 'A1_NATIVE'
+          ? enrichBrandPublicReviewPain(pool, workspaceId, brand.id, displayBrand).catch(() => 0)
+          : Promise.resolve(0),
+      ]);
 
       // Recalculate initial ICP + supply + timing score first so paid contact waterfall & deep browser customs render only fire on worthy leads
       const preScore = await recalculateBrandOpportunity(pool, workspaceId, brand.id);
-      if (options.enrichCustoms && preScore && preScore.totalScore >= 60 && isBrowserFetchEnabled()) {
-        await probePublicCustomsIndex(pool, workspaceId, brand.id, brand.canonical_name, brand.aliases, {
-          deepRender: true,
-        }).catch(() => 0);
-      }
-      if (options.enrichContacts !== false && preScore && preScore.totalScore >= 35) {
-        await runPeopleWaterfallForBrand(pool, workspaceId, {
-          id: brand.id,
-          canonicalName: brand.canonical_name,
-          domain: brand.normalized_domain,
-          estimatedHeadcount: brand.estimated_headcount,
-          icpSegment: brand.icp_segment,
-        }).catch(() => null);
-      }
+      await Promise.all([
+        options.enrichCustoms && preScore && preScore.totalScore >= 60 && isBrowserFetchEnabled()
+          ? probePublicCustomsIndex(pool, workspaceId, brand.id, brand.canonical_name, brand.aliases, {
+              deepRender: true,
+            }).catch(() => 0)
+          : Promise.resolve(0),
+        options.enrichContacts !== false && preScore && preScore.totalScore >= 35
+          ? runPeopleWaterfallForBrand(pool, workspaceId, {
+              id: brand.id,
+              canonicalName: brand.canonical_name,
+              domain: brand.normalized_domain,
+              estimatedHeadcount: brand.estimated_headcount,
+              icpSegment: brand.icp_segment,
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
 
       const finalScore = await recalculateBrandOpportunity(pool, workspaceId, brand.id);
       if (finalScore && (finalScore.targetStatus === 'READY_FOR_BATTLE' || finalScore.targetStatus === 'HIGH_FIT_NEEDS_CONTACT')) {
@@ -333,7 +339,7 @@ export async function finalizeBrandsPipeline(
         }
         if (finalScore.targetStatus === 'READY_FOR_BATTLE') readyForBattle++;
       }
-    }
+    });
 
     await recomputeConnectorAttributionStats(pool, workspaceId);
     return { processed: uniqueIds.length, readyForBattle };
@@ -473,33 +479,57 @@ export async function deepDiveTarget(
           [workspaceId],
         )
       ).rows[0]?.enabled;
-      if (customsEnabled) {
-        const bolCount = await probePublicCustomsIndex(pool, workspaceId, brandId, resolvedName, [], {
-          deepRender: true,
-        }).catch(() => 0);
-        if (bolCount > 0) {
-          steps.push(
-            `海运提单索引命中 ${bolCount} 条进口/供应商记录${isBrowserFetchEnabled() ? '（含 CloakBrowser 深挖）' : ''}`,
-          );
-        }
-      }
 
-      if (isBrowserFetchEnabled()) {
-        const metaAd = await enrichBrandMetaAdLibrary(pool, workspaceId, {
+      // Parallelize all 5 independent intelligence enrichment channels for ~4-5x faster 60s Deep Dive
+      const [bolCount, metaAd, amz, pubPain, ppl] = await Promise.all([
+        customsEnabled
+          ? probePublicCustomsIndex(pool, workspaceId, brandId, resolvedName, [], {
+              deepRender: true,
+            }).catch(() => 0)
+          : Promise.resolve(0),
+        isBrowserFetchEnabled()
+          ? enrichBrandMetaAdLibrary(pool, workspaceId, {
+              id: brandId,
+              canonicalName: resolvedName,
+              domain: domain || null,
+            }).catch(() => null)
+          : Promise.resolve(null),
+        enrichBrandAmazonReviews(pool, workspaceId, brandId, displayBrand, asin || undefined).catch(() => null),
+        enrichBrandPublicReviewPain(pool, workspaceId, brandId, displayBrand).catch(() => 0),
+        runPeopleWaterfallForBrand(pool, workspaceId, {
           id: brandId,
           canonicalName: resolvedName,
           domain: domain || null,
-        }).catch(() => null);
-        if (metaAd?.matched) {
-          steps.push(
-            metaAd.activeAdCount !== null
-              ? `Meta Ad Library 实时核验：${metaAd.activeAdCount} 条美国活跃广告${metaAd.usedBrowser ? '（CloakBrowser 实测）' : ''}`
-              : `Meta Ad Library 定位官方广告主主页 (Page #${metaAd.pageId})`,
-          );
-        }
-      }
+          icpSegment,
+        }).catch(() => ({
+          foundCount: 0,
+          deliverableCount: 0,
+          usedApollo: false,
+          usedIcypeas: false,
+          usedFullEnrich: false,
+          usedProspeo: false,
+          usedHunter: false,
+          secMatched: false,
+          ukChMatched: false,
+          legalHits: 0,
+          learnedPattern: null,
+          offSiteHits: 0,
+          permutedDeliverable: 0,
+        })),
+      ]);
 
-      const amz = await enrichBrandAmazonReviews(pool, workspaceId, brandId, displayBrand, asin || undefined).catch(() => null);
+      if (bolCount > 0) {
+        steps.push(
+          `海运提单索引命中 ${bolCount} 条进口/供应商记录${isBrowserFetchEnabled() ? '（含 CloakBrowser 深挖）' : ''}`,
+        );
+      }
+      if (metaAd?.matched) {
+        steps.push(
+          metaAd.activeAdCount !== null
+            ? `Meta Ad Library 实时核验：${metaAd.activeAdCount} 条美国活跃广告${metaAd.usedBrowser ? '（CloakBrowser 实测）' : ''}`
+            : `Meta Ad Library 定位官方广告主主页 (Page #${metaAd.pageId})`,
+        );
+      }
       if (amz?.amazonUrl) {
         steps.push(
           amz.mode === 'AISA_DATAFORSEO'
@@ -507,30 +537,8 @@ export async function deepDiveTarget(
             : `匹配 Amazon 店铺在售商品页 (${amz.amazonUrl})`,
         );
       }
-
-      const pubPain = await enrichBrandPublicReviewPain(pool, workspaceId, brandId, displayBrand).catch(() => 0);
       if (pubPain > 0) steps.push(`公开社区/评价痛点探测命中 ${pubPain} 簇真实质量反馈`);
 
-      const ppl = await runPeopleWaterfallForBrand(pool, workspaceId, {
-        id: brandId,
-        canonicalName: resolvedName,
-        domain: domain || null,
-        icpSegment,
-      }).catch(() => ({
-        foundCount: 0,
-        deliverableCount: 0,
-        usedApollo: false,
-        usedIcypeas: false,
-        usedFullEnrich: false,
-        usedProspeo: false,
-        usedHunter: false,
-        secMatched: false,
-        ukChMatched: false,
-        legalHits: 0,
-        learnedPattern: null,
-        offSiteHits: 0,
-        permutedDeliverable: 0,
-      }));
       const contactExtras: string[] = [];
       if (ppl.usedFullEnrich) contactExtras.push('FullEnrich 瀑布流已触发');
       if (ppl.usedIcypeas) contactExtras.push('Icypeas 已触发');
@@ -751,7 +759,7 @@ export async function runConnectorSync(
         let enriched = 0;
         let deliverables = 0;
         let secMatchedCount = 0;
-        for (const b of missingContacts.rows) {
+        await mapWithConcurrency(missingContacts.rows, 4, async (b) => {
           const res = await runPeopleWaterfallForBrand(pool, workspaceId, {
             id: b.id,
             canonicalName: b.canonical_name,
@@ -763,7 +771,7 @@ export async function runConnectorSync(
           deliverables += res.deliverableCount;
           if (res.secMatched) secMatchedCount++;
           brandIds.push(b.id);
-        }
+        });
         metrics = {
           targeted_brands: missingContacts.rows.length,
           contacts_enriched: enriched,
@@ -784,25 +792,27 @@ export async function runConnectorSync(
         );
         let secMatched = 0;
         let offSiteContacts = 0;
-        for (const b of targets.rows) {
-          const sec = await lookupSecFormDForBrand(pool, workspaceId, b.id, b.canonical_name, {
-            domain: b.normalized_domain,
-            aliases: b.aliases || [],
-          }).catch(() => null);
+        await mapWithConcurrency(targets.rows, 4, async (b) => {
+          const [sec, ext] = await Promise.all([
+            lookupSecFormDForBrand(pool, workspaceId, b.id, b.canonical_name, {
+              domain: b.normalized_domain,
+              aliases: b.aliases || [],
+            }).catch(() => null),
+            discoverExternalPrSocialContacts(
+              pool,
+              workspaceId,
+              b.id,
+              b.canonical_name,
+              b.normalized_domain,
+              isCustomerSupportEmail,
+            ).catch(() => ({ hitsCount: 0, contactsUpserted: 0 })),
+          ]);
           if (sec?.matched) secMatched++;
-          const ext = await discoverExternalPrSocialContacts(
-            pool,
-            workspaceId,
-            b.id,
-            b.canonical_name,
-            b.normalized_domain,
-            isCustomerSupportEmail,
-          ).catch(() => ({ hitsCount: 0, contactsUpserted: 0 }));
           offSiteContacts += ext.contactsUpserted;
           if (sec?.matched || ext.contactsUpserted > 0) {
             brandIds.push(b.id);
           }
-        }
+        });
         metrics = { targeted_brands: targets.rows.length, sec_form_d_matched: secMatched, off_site_contacts: offSiteContacts };
       } else if (connectorType === 'MILLIONVERIFIER_VALIDATOR' || connectorType === 'BOUNCEBAN_CATCHALL_VERIFIER') {
         const statusFilter =
@@ -817,7 +827,7 @@ export async function runConnectorSync(
         );
         let valid = 0;
         let deliverable = 0;
-        for (const c of toCheck.rows) {
+        await mapWithConcurrency(toCheck.rows, 4, async (c) => {
           const res = await verifyEmailDeliverability(pool, workspaceId, c.email);
           await pool.query(
             `UPDATE contacts
@@ -830,7 +840,7 @@ export async function runConnectorSync(
           if (res === 'DELIVERABLE') deliverable++;
           if (['DELIVERABLE', 'MX_VALID', 'CATCH_ALL'].includes(res)) valid++;
           brandIds.push(c.brand_id);
-        }
+        });
         metrics = { checked: toCheck.rows.length, deliverable, deliverable_or_valid: valid };
       } else {
         throw new Error(`Unsupported connector: ${connectorType}`);

@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { Semaphore } from '../lib/concurrency.ts';
 import {
   classifyEmailAddress,
   deriveBrandSearchHint,
@@ -11,6 +12,15 @@ import { adjudicateSecEntityMatch } from '../lib/precision-judge.ts';
 import { searchSearxng } from '../lib/ssrf.ts';
 
 const SEC_USER_AGENT = 'BoteinResearch/2.0 (ops@lancco.com)';
+// SEC EDGAR Fair Access limit is 10 req/s; gate to 4 concurrent with 120ms pacing
+const secFetchSem = new Semaphore(4);
+let lastSecReqAt = 0;
+
+async function paceSecRequest(): Promise<void> {
+  const waitMs = Math.max(0, 120 - (Date.now() - lastSecReqAt));
+  if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+  lastSecReqAt = Date.now();
+}
 
 export interface SecRelatedPerson {
   fullName: string;
@@ -18,7 +28,7 @@ export interface SecRelatedPerson {
   lastName: string;
   relationships: string[];
   clarification: string;
-  seniorityRole: 'FOUNDER' | 'OPS_SUPPLY_CHAIN' | 'SOURCING' | 'PRODUCT_DEV';
+  seniorityRole: 'FOUNDER' | 'OPS_SUPPLY_CHAIN' | 'SOURCING' | 'PRODUCT_DEV' | 'OTHER_IRRELEVANT';
   jobTitle: string;
 }
 
@@ -226,6 +236,8 @@ export function parseSecFormDXml(xml: string, cik: string, secFilingUrl: string)
       isSigner ||
       /founder|ceo|chief executive|president|executive officer/i.test(jobTitle);
     const isOps = /coo|operations|supply chain|manufacturing|sourcing|procurement/i.test(jobTitle);
+    const isPureOutsideDirector =
+      !isFounderOrExec && !isOps && /\b(director|promoter)\b/i.test(jobTitle) && !/executive|officer|managing/i.test(jobTitle);
 
     relatedPersons.push({
       fullName,
@@ -233,7 +245,13 @@ export function parseSecFormDXml(xml: string, cik: string, secFilingUrl: string)
       lastName,
       relationships,
       clarification,
-      seniorityRole: isOps ? 'OPS_SUPPLY_CHAIN' : isFounderOrExec ? 'FOUNDER' : 'OPS_SUPPLY_CHAIN',
+      seniorityRole: isOps
+        ? 'OPS_SUPPLY_CHAIN'
+        : isFounderOrExec
+          ? 'FOUNDER'
+          : isPureOutsideDirector
+            ? 'OTHER_IRRELEVANT'
+            : 'OPS_SUPPLY_CHAIN',
       jobTitle,
     });
   }
@@ -277,35 +295,41 @@ export function parseSecFormDXml(xml: string, cik: string, secFilingUrl: string)
 }
 
 async function fetchSecJson<T>(url: string): Promise<T | null> {
-  try {
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': SEC_USER_AGENT,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as T;
-  } catch {
-    return null;
-  }
+  return secFetchSem.run(async () => {
+    await paceSecRequest();
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': SEC_USER_AGENT,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as T;
+    } catch {
+      return null;
+    }
+  });
 }
 
 async function fetchSecText(url: string): Promise<string> {
-  try {
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': SEC_USER_AGENT,
-        Accept: 'application/xml, text/xml, text/plain',
-      },
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (!res.ok) return '';
-    return await res.text();
-  } catch {
-    return '';
-  }
+  return secFetchSem.run(async () => {
+    await paceSecRequest();
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': SEC_USER_AGENT,
+          Accept: 'application/xml, text/xml, text/plain',
+        },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) return '';
+      return await res.text();
+    } catch {
+      return '';
+    }
+  });
 }
 
 /** Look up free US government SEC Form D disclosures for HQ address, direct phone, and officers. */
@@ -446,6 +470,7 @@ export async function lookupSecFormDForBrand(
     const isExactCompactMatch = searchNames.some(
       (q) => cleanEntityTokens(q).join('') === cleanEntityTokens(parsed.entityName).join('') && cleanEntityTokens(q).length >= 2,
     );
+    const isSingleWordAmbiguous = cleanEntityTokens(brandName).length === 1 && !isExactCompactMatch;
     if (!isExactCompactMatch) {
       const verdict = await adjudicateSecEntityMatch({
         brandName,
@@ -459,6 +484,12 @@ export async function lookupSecFormDForBrand(
       });
       if (verdict && (!verdict.isSameCompany || verdict.confidence < 75)) {
         continue;
+      }
+      // Fail closed on ambiguous 1-word homonyms when LLM is unavailable unless SEC entity explicitly names a CPG qualifier
+      if (!verdict && isSingleWordAmbiguous) {
+        const entityTokens = cleanEntityTokens(parsed.entityName);
+        const hasCpgQualifier = entityTokens.some((t) => ALLOWED_CPG_SECOND_TOKENS.has(t));
+        if (!hasCpgQualifier) continue;
       }
     }
 
@@ -493,8 +524,9 @@ export async function lookupSecFormDForBrand(
       [brandId, JSON.stringify(metaPatch), estHeadcountFromSec],
     );
 
-    // Prioritize Executive Officers / Signer before general Directors
-    const sortedOfficers = [...parsed.relatedPersons].sort((a, b) => {
+    // Prioritize Executive Officers / Signer before general Directors; exclude pure outside VC Directors/Promoters
+    const operationalOfficers = parsed.relatedPersons.filter((p) => p.seniorityRole !== 'OTHER_IRRELEVANT');
+    const sortedOfficers = [...(operationalOfficers.length ? operationalOfficers : parsed.relatedPersons)].sort((a, b) => {
       const aExec = /CEO|Chief Executive|Executive Officer|President|Founder/i.test(a.jobTitle) ? 0 : 1;
       const bExec = /CEO|Chief Executive|Executive Officer|President|Founder/i.test(b.jobTitle) ? 0 : 1;
       return aExec - bExec;
@@ -511,7 +543,7 @@ export async function lookupSecFormDForBrand(
         linkedinUrl: '',
         sourceProvider: 'SEC_EDGAR_FORM_D',
         sourceUrl: parsed.secFilingUrl,
-        confidenceScore: 80,
+        confidenceScore: officer.seniorityRole === 'OTHER_IRRELEVANT' ? 40 : 80,
         verificationNotes: `SEC Form D 备案高管 (${parsed.entityName} · ${parsed.filingDate || '已备案'})`,
       });
       officersUpserted++;
@@ -618,7 +650,12 @@ export function extractOffsiteEmailsAndNames(
       });
     }
 
-    // Extract clear PR Newswire / Business Wire / Interview quoted executives
+    // Extract clear PR Newswire / Business Wire / Interview quoted executives ONLY when snippet mentions the brand's domain stem
+    const domStem = cleanDomain.split('.')[0]?.replace(/[^a-z0-9]/g, '') || '';
+    const snippetCompact = combined.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const snippetMentionsBrand = domStem.length >= 3 && snippetCompact.includes(domStem);
+    if (!snippetMentionsBrand) continue;
+
     const titleRoleMatches = [
       ...combined.matchAll(
         /\b([A-Z][a-z]{1,15}\s+[A-Z][a-z]{1,18}),\s+(Co-?Founder(?:\s+and\s+(?:CEO|COO|President))?|Founder(?:\s+and\s+CEO)?|Chief\s+(?:Executive|Operating|Supply\s+Chain)\s+Officer|CEO|COO|VP\s+of\s+(?:Operations|Supply\s+Chain|Product))\b/g,

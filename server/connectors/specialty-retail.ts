@@ -1,10 +1,12 @@
 import type pg from 'pg';
+import { mapWithConcurrency } from '../lib/concurrency.ts';
 import {
   detectCategoriesFromText,
   detectGiantParent,
   detectIndustrialCleaningEntity,
   detectSelfManufacturer,
   detectWholesaleBuyerEntity,
+  normalizeCompanyName,
   parsePackCountAndUnitPrice,
   upsertBrandEntity,
   upsertSignal,
@@ -289,8 +291,8 @@ export async function runSpecialtyRetailSync(
     discoverOpenProductsFactsRetailBrands(),
   ]);
   for (const cand of [...vitacostCandidates, ...iherbCandidates, ...pkgFreeCandidates, ...opfCandidates, ...groveCandidates]) {
-    const key = cand.brandName.toLowerCase();
-    if (!byBrand.has(key)) byBrand.set(key, cand);
+    const key = normalizeCompanyName(cand.brandName);
+    if (key && !byBrand.has(key)) byBrand.set(key, cand);
   }
 
   // 2. Best-effort SearXNG supplement for Thrive Market & Target Clean
@@ -324,9 +326,9 @@ export async function runSpecialtyRetailSync(
         "SELECT canonical_name FROM brands WHERE workspace_id = $1 AND 'SPECIALTY_RETAIL_DIRECTORY' = ANY(discovery_sources)",
         [workspaceId],
       )
-    ).rows.map((r) => r.canonical_name.toLowerCase()),
+    ).rows.map((r) => normalizeCompanyName(r.canonical_name)),
   );
-  const candidates = [...byBrand.values()].filter((c) => !existingNames.has(c.brandName.toLowerCase()));
+  const candidates = [...byBrand.values()].filter((c) => !existingNames.has(normalizeCompanyName(c.brandName)));
   const batch = (candidates.length ? candidates : [...byBrand.values()]).slice(0, maxBrands);
 
   let discovered = 0;
@@ -334,7 +336,7 @@ export async function runSpecialtyRetailSync(
   let excludedGiants = 0;
   const brandIds: string[] = [];
 
-  for (const cand of batch) {
+  await mapWithConcurrency(batch, 4, async (cand) => {
     try {
       discovered++;
       const giant = detectGiantParent(cand.brandName);
@@ -353,7 +355,7 @@ export async function runSpecialtyRetailSync(
               : {},
         });
         excludedGiants++;
-        continue;
+        return;
       }
 
       const wholesaleCls = detectWholesaleBuyerEntity(cand.brandName, cand.snippet);
@@ -374,7 +376,7 @@ export async function runSpecialtyRetailSync(
       }
       if (probed?.excludedGiant) {
         excludedGiants++;
-        continue;
+        return;
       }
 
       const brandId = probed?.brandId
@@ -397,7 +399,7 @@ export async function runSpecialtyRetailSync(
         await upsertSku(pool, workspaceId, brandId, {
           channel: 'RETAIL',
           externalSkuId: `retail:${cand.channel}:${cand.sampleSkuTitle.toLowerCase().slice(0, 60)}`,
-          category: cats[0] || 'LAUNDRY_PODS',
+          category: cats[0] || 'ADJACENT_HOME_CARE',
           title: cand.sampleSkuTitle,
           packCount,
           priceUsd: cand.samplePriceUsd ?? null,
@@ -417,7 +419,7 @@ export async function runSpecialtyRetailSync(
         verbatimQuotes: [{ quote: cand.snippet.slice(0, 300), url: cand.url }],
         sourceConnectorType: 'SPECIALTY_RETAIL_DIRECTORY',
         sourceUrl: cand.url,
-        dedupKey: `retail:${cand.channel}:${cand.brandName.toLowerCase()}`,
+        dedupKey: `retail:${cand.channel}:${normalizeCompanyName(cand.brandName)}`,
       });
 
       qualified++;
@@ -425,7 +427,7 @@ export async function runSpecialtyRetailSync(
     } catch (e) {
       errors.push(`${cand.brandName}: ${e instanceof Error ? e.message : String(e)}`);
     }
-  }
+  });
 
   return { discovered, qualified, excludedGiants, brandIds, errors };
 }

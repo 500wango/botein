@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { mapWithConcurrency } from '../lib/concurrency.ts';
 import {
   cleanDisplayBrandName,
   detectCategoriesFromText,
@@ -22,20 +23,27 @@ interface TrademarkLead {
   sourceUrl: string;
 }
 
-async function discoverTrademarkiaDirect(query: string): Promise<TrademarkLead[]> {
+async function discoverTrademarkiaDirect(query: string, seenSlugs: Set<string>): Promise<TrademarkLead[]> {
   const out: TrademarkLead[] = [];
   const searchUrl = `https://www.trademarkia.com/search/trademarks?query=${encodeURIComponent(query)}&country=us`;
   const res = await safePublicFetch(searchUrl, { timeoutMs: 10_000, accept: 'text/html' });
   if (res.status !== 200) return out;
 
   // Extract unique trademark detail URLs with 8-digit USPTO serial numbers
-  const slugs = [...new Set([...res.body.matchAll(/href="(\/[a-z0-9-]+-(\d{8}))"/gi)].map((m) => m[1]))];
-  for (const slug of slugs.slice(0, 6)) {
+  const slugs = [...new Set([...res.body.matchAll(/href="(\/[a-z0-9-]+-(\d{8}))"/gi)].map((m) => m[1]))]
+    .filter((s) => {
+      if (seenSlugs.has(s)) return false;
+      seenSlugs.add(s);
+      return true;
+    })
+    .slice(0, 6);
+
+  await mapWithConcurrency(slugs, 4, async (slug) => {
     const detailUrl = `https://www.trademarkia.com${slug}`;
     const serialNo = slug.match(/(\d{8})$/)?.[1] || '';
     try {
       const detail = await safePublicFetch(detailUrl, { timeoutMs: 8000, accept: 'text/html' });
-      if (detail.status !== 200) continue;
+      if (detail.status !== 200) return;
 
       const markMatch = detail.body.match(/<title>([^|<]+?)\s+Trademark/i)?.[1]?.trim()
         || slug.replace(/^\//, '').replace(/-\d{8}$/, '').replace(/-/g, ' ').toUpperCase();
@@ -45,20 +53,20 @@ async function discoverTrademarkiaDirect(query: string): Promise<TrademarkLead[]
         text.match(/Owned by\s+([A-Z0-9][A-Za-z0-9\s.,&'/-]{2,65}?)(?:,\s*a\s+|\s+based\s+|\.\s+The\s+trademark)/i)?.[1]?.trim() ||
         detail.body.match(/"name"\s*:\s*"Trademarks owned by ([^"]+)"/i)?.[1]?.trim() ||
         '';
-      if (!ownerMatch) continue;
+      if (!ownerMatch) return;
 
       // Strictly require Class 003 AND laundry/dishwasher/detergent/scent goods scope so moving/software marks (PODS, TSheets) never leak in
       const isLaundryClass003 =
         /\b(?:class\s*003|003\b|cosmetics\s+and\s+cleaning)/i.test(text) &&
         /\b(?:laundry\s+(?:detergent|pods?|pacs?|sheets?|booster)|dishwasher\s+(?:detergent|pods?|tablets?)|detergent\s+pods?|scent\s+booster)\b/i.test(text);
-      if (!isLaundryClass003) continue;
+      if (!isLaundryClass003) return;
 
       const filingDate = text.match(/\b(?:Filed|Filing Date)\s*:?\s*([A-Z][a-z]{2}\s+\d{1,2},\s+20\d{2}|\d{4}-\d{2}-\d{2})/i)?.[1] || '';
       // Skip stale trademarks older than 3 years (we want active pre-launch / expansion windows)
       if (filingDate) {
         const parsedTs = Date.parse(filingDate);
         if (Number.isFinite(parsedTs) && Date.now() - parsedTs > 3 * 365 * 86_400_000) {
-          continue;
+          return;
         }
       }
       const isIntentToUse = /\b(1b|intent[- ]to[- ]use)\b/i.test(text);
@@ -78,7 +86,7 @@ async function discoverTrademarkiaDirect(query: string): Promise<TrademarkLead[]
     } catch {
       // skip individual trademark fetch failure
     }
-  }
+  });
   return out;
 }
 
@@ -90,18 +98,21 @@ export async function runUsptoTrademarkSync(
   const leads = new Map<string, TrademarkLead>();
   const errors: string[] = [];
 
-  // 1. Direct Trademarkia US Class 003 structured HTML/JSON-LD extraction (immune to SearXNG throttling)
-  for (const term of ['laundry pods', 'laundry sheets', 'dishwasher pods']) {
-    try {
-      const found = await discoverTrademarkiaDirect(term);
-      for (const lead of found) {
-        const key = `${lead.ownerName.toLowerCase()}::${lead.serialNo}`;
-        if (!leads.has(key)) leads.set(key, lead);
+  // 1. Direct Trademarkia US Class 003 structured HTML/JSON-LD extraction (parallel + slug deduplicated)
+  const seenSlugs = new Set<string>();
+  await Promise.all(
+    ['laundry pods', 'laundry sheets', 'dishwasher pods'].map(async (term) => {
+      try {
+        const found = await discoverTrademarkiaDirect(term, seenSlugs);
+        for (const lead of found) {
+          const key = `${lead.ownerName.toLowerCase()}::${lead.serialNo}`;
+          if (!leads.has(key)) leads.set(key, lead);
+        }
+      } catch (e) {
+        errors.push(`Trademarkia (${term}): ${e instanceof Error ? e.message : String(e)}`);
       }
-    } catch (e) {
-      errors.push(`Trademarkia (${term}): ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
+    }),
+  );
 
   // 2. Best-effort SearXNG supplement if Trademarkia returned fewer than 4 leads
   if (leads.size < 4) {
@@ -133,7 +144,7 @@ export async function runUsptoTrademarkSync(
   let excludedGiants = 0;
   const brandIds: string[] = [];
 
-  for (const lead of [...leads.values()].slice(0, maxLeads)) {
+  await mapWithConcurrency([...leads.values()].slice(0, maxLeads), 4, async (lead) => {
     try {
       discovered++;
       const giant = detectGiantParent(`${lead.markName} ${lead.ownerName}`);
@@ -153,7 +164,7 @@ export async function runUsptoTrademarkSync(
               : {},
         });
         excludedGiants++;
-        continue;
+        return;
       }
 
       let links = await resolveEntityWebsiteAndLinkedin(lead.ownerName, 'laundry detergent');
@@ -179,6 +190,10 @@ export async function runUsptoTrademarkSync(
         } catch {
           // pre-launch trademark may not have storefront yet
         }
+      }
+      if (probed?.excludedGiant) {
+        excludedGiants++;
+        return;
       }
 
       const brandId = probed?.brandId
@@ -225,7 +240,7 @@ export async function runUsptoTrademarkSync(
     } catch (e) {
       errors.push(`${lead.markName}: ${e instanceof Error ? e.message : String(e)}`);
     }
-  }
+  });
 
   return { discovered, qualified, excludedGiants, brandIds, errors };
 }

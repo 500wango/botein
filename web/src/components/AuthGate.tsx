@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowUpRight, ShieldCheck } from '@phosphor-icons/react';
+import { ArrowUpRight, Eye, EyeSlash, ShieldCheck } from '@phosphor-icons/react';
 import { api } from '../api';
 
 interface AuthGateProps {
@@ -10,6 +10,7 @@ interface AuthGateProps {
 export function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps) {
   const [username, setUsername] = useState(needsSetup ? 'owner' : '');
   const [password, setPassword] = useState('');
+  const [showPwd, setShowPwd] = useState(false);
   const [displayName, setDisplayName] = useState('LANCCO 负责人');
   const [email, setEmail] = useState('');
   const [busy, setBusy] = useState(false);
@@ -48,7 +49,11 @@ export function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps) {
         </div>
 
         <div className="auth-thesis">
-          <h2>每一条商机，都是一份有据可查的档案。</h2>
+          <h2>
+            每一条商机，
+            <br />
+            都是一份有据可查的档案。
+          </h2>
           <p>把官网货架、90 天差评、海关提单、高管邮箱与对治方案收进同一份卷宗。证据先于推销，判断先于触达。</p>
           <div className="auth-points">
             <span><i />多源证据链</span>
@@ -64,7 +69,7 @@ export function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps) {
       <section className="auth-right">
         <div className="auth-card">
           <div className="auth-eyebrow">
-            <ShieldCheck size={13} weight="light" />
+            <ShieldCheck size={14} weight="regular" />
             {needsSetup ? '首次启动初始化' : '工作区登录'}
           </div>
           <h1 className="auth-title">
@@ -83,6 +88,8 @@ export function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps) {
                 id="auth-username"
                 type="text"
                 required
+                autoFocus
+                autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="owner"
@@ -108,6 +115,7 @@ export function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps) {
                   <input
                     id="auth-email"
                     type="email"
+                    autoComplete="email"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="export@lancco.com"
@@ -118,24 +126,44 @@ export function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps) {
             )}
 
             <div>
-              <label className="field-label" htmlFor="auth-password">密码（至少 6 位）</label>
-              <input
-                id="auth-password"
-                type="password"
-                required
-                minLength={6}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="field-input"
-              />
+              <label className="field-label" htmlFor="auth-password">
+                {needsSetup ? '设置密码（至少 6 位）' : '登录密码'}
+              </label>
+              <div className="field-pwd-wrap">
+                <input
+                  id="auth-password"
+                  type={showPwd ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  autoComplete={needsSetup ? 'new-password' : 'current-password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="field-input"
+                />
+                <button
+                  type="button"
+                  className="field-pwd-toggle"
+                  onClick={() => setShowPwd((v) => !v)}
+                  aria-label={showPwd ? '隐藏密码' : '显示密码'}
+                  tabIndex={-1}
+                >
+                  {showPwd ? <EyeSlash size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
             </div>
 
-            {error && <div className="auth-error">{error}</div>}
+            {error && (
+              <div className="auth-error" role="alert">
+                {error}
+              </div>
+            )}
 
             <button type="submit" disabled={busy} className="auth-submit">
               <span>{busy ? '正在进入…' : needsSetup ? '创建负责人并进入工作台' : '登录工作台'}</span>
-              <span><ArrowUpRight size={16} weight="light" /></span>
+              <span className="auth-submit-orb" aria-hidden="true">
+                <ArrowUpRight size={16} weight="regular" />
+              </span>
             </button>
           </form>
         </div>
@@ -143,3 +171,4 @@ export function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps) {
     </div>
   );
 }
+export default AuthGate;

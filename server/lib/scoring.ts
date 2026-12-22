@@ -1,5 +1,26 @@
 import type pg from 'pg';
+import { TtlLruCache } from './concurrency.ts';
 import type { IcpSegment } from './entity-gate.ts';
+
+const wsScoringMetaCache = new TtlLruCache<
+  string,
+  {
+    supportedMarkets: string[];
+    prohibitedMarkets: string[];
+    cards: Array<{
+      id: string;
+      code: string;
+      target_categories: string[];
+      target_signal_types: string[];
+      target_icp_segments: string[];
+    }>;
+  }
+>(64, 30_000);
+
+export function clearScoringMetaCache(workspaceId?: string): void {
+  if (workspaceId) wsScoringMetaCache.delete(workspaceId);
+  else wsScoringMetaCache.clear();
+}
 
 export interface ScoreFactor {
   dimension: 'ICP_FIT' | 'SUPPLY_OPENNESS' | 'TIMING_SIGNAL' | 'REACHABILITY';
@@ -32,133 +53,141 @@ export async function recalculateBrandOpportunity(
   workspaceId: string,
   brandId: string,
 ): Promise<OpportunityScoreResult | null> {
-  const brandRes = await pool.query<{
-    id: string;
-    canonical_name: string;
-    icp_segment: IcpSegment;
-    exclusion_reason: string;
-    hq_country: string;
-    estimated_headcount: number | null;
-    estimated_monthly_units: number | null;
-    estimated_monthly_traffic: number | null;
-    storefront_platform: string;
-    product_categories: string[];
-    discovery_sources: string[];
-    first_seen_source: string;
-    normalized_domain: string | null;
-    amazon_store_url: string;
-    metadata: Record<string, unknown> | null;
-  }>(
-    `SELECT id, canonical_name, icp_segment, exclusion_reason, hq_country, estimated_headcount,
-            estimated_monthly_units, estimated_monthly_traffic, storefront_platform,
-            product_categories, discovery_sources, first_seen_source, normalized_domain, amazon_store_url, metadata
-     FROM brands WHERE id = $1 AND workspace_id = $2`,
-    [brandId, workspaceId],
-  );
+  const [brandRes, skusRes, sigRes, shipRes, contactRes, rankingsRes, cachedWsMeta] = await Promise.all([
+    pool.query<{
+      id: string;
+      canonical_name: string;
+      icp_segment: IcpSegment;
+      exclusion_reason: string;
+      hq_country: string;
+      estimated_headcount: number | null;
+      estimated_monthly_units: number | null;
+      estimated_monthly_traffic: number | null;
+      storefront_platform: string;
+      product_categories: string[];
+      discovery_sources: string[];
+      first_seen_source: string;
+      normalized_domain: string | null;
+      amazon_store_url: string;
+      metadata: Record<string, unknown> | null;
+    }>(
+      `SELECT id, canonical_name, icp_segment, exclusion_reason, hq_country, estimated_headcount,
+              estimated_monthly_units, estimated_monthly_traffic, storefront_platform,
+              product_categories, discovery_sources, first_seen_source, normalized_domain, amazon_store_url, metadata
+       FROM brands WHERE id = $1 AND workspace_id = $2`,
+      [brandId, workspaceId],
+    ),
+    pool.query<{
+      id: string;
+      channel: string;
+      category: string;
+      title: string;
+      price_usd: string | null;
+      price_per_unit: string | null;
+      monthly_bought_badge: string;
+      bsr_rank: number | null;
+      in_stock: boolean;
+      review_count: number | null;
+    }>(
+      `SELECT id, channel, category, title, price_usd, price_per_unit, monthly_bought_badge, bsr_rank, in_stock, review_count
+       FROM brand_skus WHERE workspace_id = $1 AND brand_id = $2 ORDER BY observed_at DESC`,
+      [workspaceId, brandId],
+    ),
+    pool.query<{
+      id: string;
+      signal_type: string;
+      trust_tier: string;
+      severity_score: number;
+      headline: string;
+      source_connector_type: string;
+      observed_at: string;
+    }>(
+      `SELECT id, signal_type, trust_tier, severity_score, headline, source_connector_type, observed_at
+       FROM commercial_signals WHERE workspace_id = $1 AND brand_id = $2
+       ORDER BY severity_score DESC, observed_at DESC`,
+      [workspaceId, brandId],
+    ),
+    pool.query<{
+      id: string;
+      shipper_type: string;
+      shipper_raw: string;
+      teu_count: string;
+      arrival_date: string | null;
+    }>(
+      `SELECT id, shipper_type, shipper_raw, teu_count, arrival_date
+       FROM customs_shipments WHERE workspace_id = $1 AND brand_id = $2
+       ORDER BY arrival_date DESC NULLS LAST`,
+      [workspaceId, brandId],
+    ),
+    pool.query<{
+      id: string;
+      full_name: string;
+      deliverability: string;
+      seniority_role: string;
+      job_title: string;
+      email: string;
+      linkedin_url: string;
+      confidence_score: number;
+      tenure_status: string;
+    }>(
+      `SELECT id, full_name, deliverability, seniority_role, job_title, email, linkedin_url,
+              COALESCE(confidence_score, 50) AS confidence_score,
+              COALESCE(tenure_status, 'UNCONFIRMED') AS tenure_status
+       FROM contacts
+       WHERE workspace_id = $1 AND brand_id = $2 AND COALESCE(rejected_by_user, FALSE) = FALSE`,
+      [workspaceId, brandId],
+    ),
+    pool.query<{
+      country_code: string;
+      raw_rank: number;
+      challenger_rank: number;
+      sku_count: number;
+      local_origin_status: string;
+      channel_sources: string[];
+    }>(
+      `SELECT country_code, raw_rank, challenger_rank, sku_count, local_origin_status, channel_sources
+       FROM brand_market_rankings WHERE workspace_id = $1 AND brand_id = $2
+       ORDER BY raw_rank ASC`,
+      [workspaceId, brandId],
+    ),
+    (async () => {
+      const hit = wsScoringMetaCache.get(workspaceId);
+      if (hit) return hit;
+      const [wsRes, fpRes, cardsRes] = await Promise.all([
+        pool.query<{ supported_markets: string[] }>('SELECT supported_markets FROM workspaces WHERE id = $1', [workspaceId]),
+        pool.query<{ prohibited_markets: string[] }>('SELECT prohibited_markets FROM factory_profiles WHERE workspace_id = $1', [workspaceId]).catch(() => ({ rows: [] as Array<{ prohibited_markets: string[] }> })),
+        pool.query<{
+          id: string;
+          code: string;
+          target_categories: string[];
+          target_signal_types: string[];
+          target_icp_segments: string[];
+        }>(
+          `SELECT id, code, target_categories, target_signal_types, target_icp_segments
+           FROM factory_solution_cards WHERE workspace_id = $1 AND active = TRUE
+           ORDER BY created_at ASC, code ASC`,
+          [workspaceId],
+        ),
+      ]);
+      const meta = {
+        supportedMarkets: (wsRes.rows[0]?.supported_markets || ['US', 'CA']).map((m) => m.toUpperCase()),
+        prohibitedMarkets: (fpRes.rows[0]?.prohibited_markets || []).map((m) => m.toUpperCase()),
+        cards: cardsRes.rows,
+      };
+      wsScoringMetaCache.set(workspaceId, meta);
+      return meta;
+    })(),
+  ]);
+
   const brand = brandRes.rows[0];
   if (!brand) return null;
 
-  const wsMarketsRes = await pool.query<{ supported_markets: string[] }>(
-    'SELECT supported_markets FROM workspaces WHERE id = $1',
-    [workspaceId],
-  );
-  const supportedMarkets = (wsMarketsRes.rows[0]?.supported_markets || ['US', 'CA']).map((m) => m.toUpperCase());
-
-  const skusRes = await pool.query<{
-    id: string;
-    channel: string;
-    category: string;
-    title: string;
-    price_usd: string | null;
-    price_per_unit: string | null;
-    monthly_bought_badge: string;
-    bsr_rank: number | null;
-    in_stock: boolean;
-    review_count: number | null;
-  }>(
-    `SELECT id, channel, category, title, price_usd, price_per_unit, monthly_bought_badge, bsr_rank, in_stock, review_count
-     FROM brand_skus WHERE workspace_id = $1 AND brand_id = $2 ORDER BY observed_at DESC`,
-    [workspaceId, brandId],
-  );
+  const { supportedMarkets, prohibitedMarkets, cards } = cachedWsMeta;
   const skus = skusRes.rows;
-
-  const sigRes = await pool.query<{
-    id: string;
-    signal_type: string;
-    trust_tier: string;
-    severity_score: number;
-    headline: string;
-    source_connector_type: string;
-  }>(
-    `SELECT id, signal_type, trust_tier, severity_score, headline, source_connector_type
-     FROM commercial_signals WHERE workspace_id = $1 AND brand_id = $2
-     ORDER BY severity_score DESC, observed_at DESC`,
-    [workspaceId, brandId],
-  );
   const signals = sigRes.rows;
-
-  const shipRes = await pool.query<{
-    id: string;
-    shipper_type: string;
-    shipper_raw: string;
-    teu_count: string;
-    arrival_date: string | null;
-  }>(
-    `SELECT id, shipper_type, shipper_raw, teu_count, arrival_date
-     FROM customs_shipments WHERE workspace_id = $1 AND brand_id = $2
-     ORDER BY arrival_date DESC NULLS LAST`,
-    [workspaceId, brandId],
-  );
   const shipments = shipRes.rows;
-
-  const contactRes = await pool.query<{
-    id: string;
-    full_name: string;
-    deliverability: string;
-    seniority_role: string;
-    job_title: string;
-    email: string;
-    linkedin_url: string;
-    confidence_score: number;
-    tenure_status: string;
-  }>(
-    `SELECT id, full_name, deliverability, seniority_role, job_title, email, linkedin_url,
-            COALESCE(confidence_score, 50) AS confidence_score,
-            COALESCE(tenure_status, 'UNCONFIRMED') AS tenure_status
-     FROM contacts
-     WHERE workspace_id = $1 AND brand_id = $2 AND COALESCE(rejected_by_user, FALSE) = FALSE`,
-    [workspaceId, brandId],
-  );
   const contacts = contactRes.rows;
-
-  const rankingsRes = await pool.query<{
-    country_code: string;
-    raw_rank: number;
-    challenger_rank: number;
-    sku_count: number;
-    local_origin_status: string;
-    channel_sources: string[];
-  }>(
-    `SELECT country_code, raw_rank, challenger_rank, sku_count, local_origin_status, channel_sources
-     FROM brand_market_rankings WHERE workspace_id = $1 AND brand_id = $2
-     ORDER BY raw_rank ASC`,
-    [workspaceId, brandId],
-  );
   const rankings = rankingsRes.rows;
-
-  const cardsRes = await pool.query<{
-    id: string;
-    code: string;
-    target_categories: string[];
-    target_signal_types: string[];
-    target_icp_segments: string[];
-  }>(
-    `SELECT id, code, target_categories, target_signal_types, target_icp_segments
-     FROM factory_solution_cards WHERE workspace_id = $1 AND active = TRUE
-     ORDER BY created_at ASC, code ASC`,
-    [workspaceId],
-  );
-  const cards = cardsRes.rows;
 
   const factors: ScoreFactor[] = [];
 
@@ -214,9 +243,10 @@ export async function recalculateBrandOpportunity(
       points: pts,
       label: `${topRanking.country_code} 洗衣凝珠榜 #${topRanking.raw_rank}（本土第 ${topRanking.challenger_rank} · ${topRanking.sku_count} 个凝珠 SKU 在售）`,
     });
-  } else if (estUnits >= 1000 && estUnits <= 60000) {
-    icpScore += 28;
-    factors.push({ dimension: 'ICP_FIT', points: 28, label: `月销体量估算 ~${estUnits.toLocaleString()} 件，契合 2万–50万粒起订区间` });
+  } else if (estUnits >= 1000 && estUnits <= 500000) {
+    const pts = estUnits > 60000 ? 29 : 28;
+    icpScore += pts;
+    factors.push({ dimension: 'ICP_FIT', points: pts, label: `月销体量估算 ~${estUnits.toLocaleString()} 件，契合 2万–50万粒起订区间` });
   } else if (totalTeu >= 2) {
     icpScore += 27;
     factors.push({ dimension: 'ICP_FIT', points: 27, label: `海运提单累计 ${totalTeu.toFixed(1)} TEU，具备明确柜量采购力` });
@@ -249,11 +279,19 @@ export async function recalculateBrandOpportunity(
     factors.push({ dimension: 'ICP_FIT', points: 10, label: '初步线索实体，待进一步产品与渠道充实' });
   }
 
-  // Target market guardrail: penalize brands outside workspace supported_markets
   const hqCountry = (brand.hq_country || 'US').toUpperCase();
   const brandCountries = new Set<string>([hqCountry, ...rankings.map((r) => r.country_code.toUpperCase())]);
+  const inProhibitedMarket = prohibitedMarkets.length > 0 && [...brandCountries].every((c) => prohibitedMarkets.includes(c));
   const inSupportedMarket = supportedMarkets.length === 0 || [...brandCountries].some((c) => supportedMarkets.includes(c));
-  if (!inSupportedMarket && hqCountry) {
+  if (inProhibitedMarket) {
+    const penalty = Math.min(20, icpScore);
+    icpScore -= penalty;
+    factors.push({
+      dimension: 'ICP_FIT',
+      points: -penalty,
+      label: `位于工厂禁运/禁售市场 (${hqCountry})，大幅降权`,
+    });
+  } else if (!inSupportedMarket && hqCountry) {
     const penalty = Math.min(12, Math.max(0, icpScore - 4));
     icpScore -= penalty;
     factors.push({
@@ -267,7 +305,8 @@ export async function recalculateBrandOpportunity(
   // 2. Dimension 2: Supply Chain Openness (0-25)
   let supplyScore = 0;
   const hasTradingImporter = shipments.some((s) => s.shipper_type === 'TRADING_CO');
-  const hasFactoryImporter = shipments.some((s) => s.shipper_type === 'FACTORY' || s.shipper_type === 'UNKNOWN');
+  const hasFactoryImporter = shipments.some((s) => ['FACTORY', 'UNKNOWN', 'LOGISTICS'].includes(s.shipper_type));
+  const factoryAuditedClear = brand.metadata?.factory_audit_status === 'CLEAR_NO_OWN_FACTORY';
   const hasRetailChannelProof = signals.some((s) =>
     ['SPECIALTY_RETAIL_STOCKED', 'EPA_CERTIFIED', 'EPA_COMMERCIAL_BUYER', 'TRADEMARK_FILING', 'EWG_VERIFIED_CLEAN', 'FAIRE_WHOLESALE_BRAND', 'LOCAL_MARKET_TOP_50'].includes(
       s.signal_type,
@@ -290,19 +329,31 @@ export async function recalculateBrandOpportunity(
     supplyScore = 19;
     factors.push({ dimension: 'SUPPLY_OPENNESS', points: 19, label: '非日化自建制造背景跨界品牌，新品 100% 依赖外部 ODM/OEM' });
   } else if (hasRetailChannelProof) {
-    supplyScore = 18;
-    factors.push({ dimension: 'SUPPLY_OPENNESS', points: 18, label: '商超/合规渠道品牌且通过官网无自建工厂排查，具备明确 OEM 代工合作条件' });
+    supplyScore = factoryAuditedClear ? 19 : 17;
+    factors.push({
+      dimension: 'SUPPLY_OPENNESS',
+      points: supplyScore,
+      label: factoryAuditedClear
+        ? '商超/合规渠道品牌且通过官网无自建工厂核验，具备明确 OEM 代工合作条件'
+        : '商超/合规渠道品牌，具备较高 OEM 代工外包潜力',
+    });
   } else if (brand.storefront_platform === 'SHOPIFY' || brand.icp_segment === 'A1_NATIVE') {
-    supplyScore = 16;
-    factors.push({ dimension: 'SUPPLY_OPENNESS', points: 16, label: '轻资产消费品牌，已排除自有生产设施，倾向外部合同制造' });
+    supplyScore = factoryAuditedClear ? 17 : 15;
+    factors.push({
+      dimension: 'SUPPLY_OPENNESS',
+      points: supplyScore,
+      label: factoryAuditedClear
+        ? '轻资产消费品牌，官网核验无自有生产设施，倾向外部合同制造'
+        : '轻资产独立站消费品牌，倾向外部合同制造',
+    });
   } else {
     supplyScore = 12;
     factors.push({ dimension: 'SUPPLY_OPENNESS', points: 12, label: '独立家清消费品牌，具备外部 OEM 扩品潜力' });
   }
 
   // 3. Dimension 3: Timing & Pain Signal Sharpness (0-25)
-  // Strictly separate true dynamic/pain triggers (17-25 pts) from static directory/profile badges or single-review hypotheses (<=12 pts)
   let timingScore = 0;
+  const nowMs = Date.now();
   const dynamicSignals = signals.filter(
     (s) =>
       s.trust_tier !== 'INFERRED_HYPOTHESIS' &&
@@ -332,8 +383,12 @@ export async function recalculateBrandOpportunity(
   );
 
   if (dynamicSignals.length > 0) {
+    const distinctDynamicTypes = new Set(dynamicSignals.map((s) => s.signal_type));
     const topSig = dynamicSignals[0];
-    timingScore = Math.min(25, Math.max(17, topSig.severity_score) + (dynamicSignals.length > 1 ? 3 : 0));
+    const ageDays = topSig.observed_at ? Math.max(0, (nowMs - Date.parse(topSig.observed_at)) / 86_400_000) : 0;
+    const recencyPenalty = Number.isFinite(ageDays) && ageDays > 180 ? 3 : 0;
+    const multiTypeBonus = distinctDynamicTypes.size > 1 ? 3 : 0;
+    timingScore = Math.max(12, Math.min(25, Math.max(17, topSig.severity_score) + multiTypeBonus - recencyPenalty));
     factors.push({ dimension: 'TIMING_SIGNAL', points: timingScore, label: topSig.headline });
   } else if (signals.length > 0) {
     timingScore = Math.min(12, Math.max(8, signals[0].severity_score - 5));
@@ -449,12 +504,13 @@ export async function recalculateBrandOpportunity(
   let targetStatus = 'READY_FOR_BATTLE';
   const nonReachScore = icpScore + supplyScore + timingScore;
   const hasVerifiedEntityAnchor = Boolean(brand.normalized_domain || brand.amazon_store_url || shipments.length > 0);
-  if (brand.icp_segment === 'BELOW_MOQ' || isBrandedReseller) {
+  if (brand.icp_segment === 'BELOW_MOQ' || isBrandedReseller || inProhibitedMarket) {
     targetStatus = 'WATCHLIST';
   } else if (!hasVerifiedEntityAnchor && nonReachScore >= 46) {
-    // High-potential brand still missing a verified website/channel anchor -> queue for contact/domain completion
     targetStatus = 'HIGH_FIT_NEEDS_CONTACT';
   } else if (reachScore < 10 && nonReachScore >= 46) {
+    targetStatus = 'HIGH_FIT_NEEDS_CONTACT';
+  } else if (reachScore >= 10 && reachScore < 15 && totalScore < 65 && nonReachScore >= 46) {
     targetStatus = 'HIGH_FIT_NEEDS_CONTACT';
   } else if (totalScore < 65 || reachScore < 10 || !hasVerifiedEntityAnchor) {
     targetStatus = 'WATCHLIST';

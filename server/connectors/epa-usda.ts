@@ -1,11 +1,14 @@
 import type pg from 'pg';
 import type { ProductCategory } from '../config.ts';
+import { mapWithConcurrency } from '../lib/concurrency.ts';
 import {
   detectCategoriesFromText,
   detectGiantParent,
   detectIndustrialCleaningEntity,
   detectSelfManufacturer,
   detectWholesaleBuyerEntity,
+  isGarbageOrGenericBrandName,
+  normalizeCompanyName,
   upsertBrandEntity,
   upsertSignal,
   upsertSku,
@@ -39,7 +42,8 @@ async function discoverUsdaBioPreferredRows(): Promise<EpaRow[]> {
         text.match(/(?:Company|Manufacturer|Brand)\s*:\s*([A-Z][A-Za-z0-9\s.,&'-]{2,50}?)(?:\s*[|·\-]|$)/i)?.[1]?.trim() ||
         h.title.split(/\s*[-|–—]\s*/)[0]?.replace(/^USDA BioPreferred\s*/i, '').trim();
       if (!companyMatch || companyMatch.length < 3 || /^biopreferred|catalog|product/i.test(companyMatch)) continue;
-      if (detectGiantParent(companyMatch).isGiant || detectSelfManufacturer(companyMatch).isSelfMfg) continue;
+      if (isGarbageOrGenericBrandName(companyMatch).isGarbage) continue;
+      if (detectGiantParent(companyMatch).isGiant || detectSelfManufacturer(companyMatch).isSelfMfg || detectIndustrialCleaningEntity(companyMatch, text).isIndustrial) continue;
       out.push({
         Name: h.title.slice(0, 140),
         Partner: companyMatch,
@@ -70,11 +74,14 @@ export async function runEpaRegistrySync(
   maxPartnersToEnrich = 25,
 ): Promise<{ totalPartnersParsed: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
   const errors: string[] = [];
-  const res = await safePublicFetch('https://www.epa.gov/saferchoice/products', {
-    timeoutMs: 12_000,
-    maxBytes: 4 * 1024 * 1024,
-    accept: 'text/html',
-  });
+  const [res, usdaRows] = await Promise.all([
+    safePublicFetch('https://www.epa.gov/saferchoice/products', {
+      timeoutMs: 12_000,
+      maxBytes: 4 * 1024 * 1024,
+      accept: 'text/html',
+    }),
+    discoverUsdaBioPreferredRows(),
+  ]);
   if (res.status !== 200) {
     throw new Error(`EPA Safer Choice HTTP ${res.status}`);
   }
@@ -98,7 +105,6 @@ export async function runEpaRegistrySync(
     );
   });
 
-  const usdaRows = await discoverUsdaBioPreferredRows();
   const byPartner = new Map<string, EpaRow[]>();
   for (const row of [...laundryDishRows, ...usdaRows]) {
     const partner = String(row.Partner || '').trim();
@@ -117,12 +123,12 @@ export async function runEpaRegistrySync(
         "SELECT canonical_name FROM brands WHERE workspace_id = $1 AND 'EPA_USDA_REGISTRY' = ANY(discovery_sources)",
         [workspaceId],
       )
-    ).rows.map((r) => r.canonical_name.toLowerCase()),
+    ).rows.map((r) => normalizeCompanyName(r.canonical_name)),
   );
 
   // Prioritize unsynced retail grocers & household pod/liquid brands
   const pendingPartners = [...byPartner.entries()]
-    .filter(([name]) => !existingPartners.has(name.toLowerCase()))
+    .filter(([name]) => !existingPartners.has(normalizeCompanyName(name)))
     .sort((a, b) => {
       const aBiz = detectWholesaleBuyerEntity(a[0]).isBuyer ? 1 : 0;
       const bBiz = detectWholesaleBuyerEntity(b[0]).isBuyer ? 1 : 0;
@@ -130,7 +136,7 @@ export async function runEpaRegistrySync(
     });
   const batch = (pendingPartners.length ? pendingPartners : [...byPartner.entries()]).slice(0, maxPartnersToEnrich);
 
-  for (const [partnerName, items] of batch) {
+  await mapWithConcurrency(batch, 4, async ([partnerName, items]) => {
     try {
       const giant = detectGiantParent(partnerName);
       const selfMfg = detectSelfManufacturer(partnerName);
@@ -148,7 +154,7 @@ export async function runEpaRegistrySync(
               : {},
         });
         excludedGiants++;
-        continue;
+        return;
       }
 
       const wholesaleCls = detectWholesaleBuyerEntity(
@@ -177,7 +183,7 @@ export async function runEpaRegistrySync(
       }
       if (probed?.excludedGiant) {
         excludedGiants++;
-        continue;
+        return;
       }
 
       const targetSegment: 'B_DISTRIBUTOR' | 'A1_NATIVE' | 'A2_ADJACENT' = isDistributorBuyer
@@ -263,7 +269,7 @@ export async function runEpaRegistrySync(
     } catch (e) {
       errors.push(`${partnerName}: ${e instanceof Error ? e.message : String(e)}`);
     }
-  }
+  });
 
   return {
     totalPartnersParsed: byPartner.size,

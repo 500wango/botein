@@ -1,6 +1,7 @@
 import { resolveMx } from 'node:dns/promises';
 import type pg from 'pg';
 import { getConfig, unsealSecret } from '../config.ts';
+import { TtlLruCache, withTimeout } from '../lib/concurrency.ts';
 import {
   classifyEmailAddress,
   deriveBrandSearchHint,
@@ -99,13 +100,20 @@ export function mapTitleToSeniority(title: string): SeniorityRole {
   return 'OTHER_IRRELEVANT';
 }
 
+const mxDomainCache = new TtlLruCache<string, boolean>(2000, 15 * 60_000);
+
 export async function checkDomainHasMx(domain: string): Promise<boolean> {
   const cleanDomain = domain.replace(/^www\./i, '').trim().toLowerCase();
   if (!cleanDomain || !cleanDomain.includes('.')) return false;
+  const cached = mxDomainCache.get(cleanDomain);
+  if (cached !== undefined) return cached;
   try {
-    const mx = await resolveMx(cleanDomain);
-    return mx.length > 0;
+    const mx = await withTimeout(resolveMx(cleanDomain), 4000, 'MX resolve timeout');
+    const ok = mx.length > 0;
+    mxDomainCache.set(cleanDomain, ok);
+    return ok;
   } catch {
+    mxDomainCache.set(cleanDomain, false, 60_000);
     return false;
   }
 }
@@ -1272,7 +1280,7 @@ async function discoverLinkedinProfilesForBrand(
             linkedinUrl: cand.url,
             sourceProvider: 'LINKEDIN_PUBLIC_INDEX',
             sourceUrl: cand.url,
-            confidenceScore: v.confidence,
+            confidenceScore: v.isCurrentEmployee ? v.confidence : Math.min(20, v.confidence),
             tenureStatus: v.isCurrentEmployee ? 'ACTIVE_CONFIRMED' : 'LIKELY_DEPARTED',
             verificationNotes: `AI 归属核验 (${v.confidence}%): ${v.reason}`,
           });
@@ -1327,12 +1335,18 @@ async function countVerifiedExecEmails(pool: pg.Pool, workspaceId: string, brand
          AND email <> ''
          AND COALESCE(rejected_by_user, FALSE) = FALSE
          AND COALESCE(tenure_status, 'UNCONFIRMED') <> 'LIKELY_DEPARTED'
-         AND deliverability IN ('DELIVERABLE', 'MX_VALID', 'CATCH_ALL')
+         AND deliverability = 'DELIVERABLE'
          AND seniority_role IN ('FOUNDER', 'OPS_SUPPLY_CHAIN', 'SOURCING', 'PRODUCT_DEV', 'BUYER')`,
       [workspaceId, brandId],
     )
   ).rows[0];
   return Number(row?.cnt || 0);
+}
+
+function isAcceptedPersonalBrandEmail(email: string, brandDomain: string): boolean {
+  if (!email || isCustomerSupportEmail(email) || !doesEmailBelongToBrandDomain(email, brandDomain)) return false;
+  const cls = classifyEmailAddress(email, brandDomain);
+  return cls.accepted && !cls.blocked && cls.role !== 'GENERIC_FALLBACK';
 }
 
 function doesEmailBelongToBrandDomain(email: string, brandDomain: string): boolean {
@@ -1418,8 +1432,7 @@ async function tryAisaContactWaterfall(
     if (
       found.ok &&
       found.parsed &&
-      !isCustomerSupportEmail(found.parsed.email) &&
-      doesEmailBelongToBrandDomain(found.parsed.email, domain)
+      isAcceptedPersonalBrandEmail(found.parsed.email, domain)
     ) {
       return {
         email: found.parsed.email,
@@ -1443,8 +1456,7 @@ async function tryAisaContactWaterfall(
       if (
         fe.ok &&
         fe.parsed &&
-        !isCustomerSupportEmail(fe.parsed.email) &&
-        doesEmailBelongToBrandDomain(fe.parsed.email, domain)
+        isAcceptedPersonalBrandEmail(fe.parsed.email, domain)
       ) {
         return {
           email: fe.parsed.email,
@@ -1466,8 +1478,7 @@ async function tryAisaContactWaterfall(
       if (
         fm.ok &&
         fm.parsed &&
-        !isCustomerSupportEmail(fm.parsed.email) &&
-        doesEmailBelongToBrandDomain(fm.parsed.email, domain)
+        isAcceptedPersonalBrandEmail(fm.parsed.email, domain)
       ) {
         return {
           email: fm.parsed.email,
@@ -1582,7 +1593,7 @@ async function tryAisaContactWaterfall(
         let confidence = 70;
         let note = 'AIsa Apollo 解锁实名决策人';
 
-        if (email && !isCustomerSupportEmail(email) && doesEmailBelongToBrandDomain(email, domain)) {
+        if (email && isAcceptedPersonalBrandEmail(email, domain)) {
           if (emailStatus === 'verified') {
             deliverability = 'DELIVERABLE';
             confidence = 93;
@@ -1637,7 +1648,7 @@ async function tryAisaContactWaterfall(
       usedHunter = true;
       for (const e of hunterRes.emails.slice(0, 6)) {
         const email = (e.value || '').trim().toLowerCase();
-        if (!email || isCustomerSupportEmail(email) || !doesEmailBelongToBrandDomain(email, domain)) continue;
+        if (!isAcceptedPersonalBrandEmail(email, domain)) continue;
         const jobTitle = e.position || '';
         const role = mapTitleToSeniority(jobTitle);
         if (role === 'OTHER_IRRELEVANT') continue;
@@ -1734,70 +1745,73 @@ export async function runPeopleWaterfallForBrand(
   const domainCc = inferCountryFromCcTld(brand.domain);
   const isUsEligible = (hqCountry === 'US' || hqCountry === '') && (!domainCc || domainCc === 'US');
 
-  if (isUsEligible && !brandCtxRow?.metadata?.sec_cik) {
-    const skuRows = (
-      await pool.query<{ title: string }>('SELECT title FROM brand_skus WHERE workspace_id = $1 AND brand_id = $2 LIMIT 4', [
-        workspaceId,
-        brand.id,
-      ])
-    ).rows;
-    const sec = await lookupSecFormDForBrand(pool, workspaceId, brand.id, brand.canonicalName, {
-      domain: brand.domain,
-      aliases: brandCtxRow?.aliases || [],
-      hqCountry,
-      sampleSkus: skuRows.map((s) => s.title),
-    }).catch(() => null);
-    if (sec?.matched) {
-      secMatched = true;
-      foundCount += sec.officersUpserted;
-    }
-  }
-
-  // Free Official UK Companies House registry lookup for UK brands
-  if ((hqCountry === 'UK' || hqCountry === 'GB' || Boolean(brand.domain && /\.uk$/i.test(brand.domain))) && !brandCtxRow?.metadata?.uk_ch_number) {
-    const uk = await lookupUkCompaniesHouseForBrand(pool, workspaceId, brand.id, brand.canonicalName).catch(() => null);
-    if (uk?.matched) {
-      ukChMatched = true;
-      foundCount += uk.officersUpserted;
-    }
-  }
-
   let verifiedNow = await countVerifiedExecEmails(pool, workspaceId, brand.id);
 
-  // Free statutory legal pages (/impressum, /mentions-legales, /policies/privacy-policy) & /team pages
-  if (verifiedNow < 2 && brand.domain) {
-    const legal = await discoverLegalAndTeamContacts(pool, workspaceId, brand.id, brand.domain, hqCountry).catch(() => ({
-      contactsUpserted: 0,
-      emailsFound: 0,
-      phoneFound: '',
-    }));
-    legalHits = legal.contactsUpserted;
-    foundCount += legal.contactsUpserted;
+  // Run independent Stage 1 FREE sources concurrently (SEC Form D + UK Companies House + Legal/Impressum + PR/Social)
+  const [secRes, ukRes, legalRes, extRes] = await Promise.all([
+    isUsEligible && !brandCtxRow?.metadata?.sec_cik
+      ? (async () => {
+          const skuRows = (
+            await pool.query<{ title: string }>(
+              'SELECT title FROM brand_skus WHERE workspace_id = $1 AND brand_id = $2 LIMIT 4',
+              [workspaceId, brand.id],
+            )
+          ).rows;
+          return lookupSecFormDForBrand(pool, workspaceId, brand.id, brand.canonicalName, {
+            domain: brand.domain,
+            aliases: brandCtxRow?.aliases || [],
+            hqCountry,
+            sampleSkus: skuRows.map((s) => s.title),
+          }).catch(() => null);
+        })()
+      : Promise.resolve(null),
+    (hqCountry === 'UK' || hqCountry === 'GB' || Boolean(brand.domain && /\.uk$/i.test(brand.domain))) && !brandCtxRow?.metadata?.uk_ch_number
+      ? lookupUkCompaniesHouseForBrand(pool, workspaceId, brand.id, brand.canonicalName).catch(() => null)
+      : Promise.resolve(null),
+    verifiedNow < 2 && brand.domain
+      ? discoverLegalAndTeamContacts(pool, workspaceId, brand.id, brand.domain, hqCountry).catch(() => ({
+          contactsUpserted: 0,
+          emailsFound: 0,
+          phoneFound: '',
+        }))
+      : Promise.resolve({ contactsUpserted: 0, emailsFound: 0, phoneFound: '' }),
+    verifiedNow < 2 && brand.domain
+      ? discoverExternalPrSocialContacts(
+          pool,
+          workspaceId,
+          brand.id,
+          brand.canonicalName,
+          brand.domain,
+          isCustomerSupportEmail,
+        ).catch(() => ({ hitsCount: 0, contactsUpserted: 0 }))
+      : Promise.resolve({ hitsCount: 0, contactsUpserted: 0 }),
+  ]);
+
+  if (secRes?.matched) {
+    secMatched = true;
+    foundCount += secRes.officersUpserted;
   }
+  if (ukRes?.matched) {
+    ukChMatched = true;
+    foundCount += ukRes.officersUpserted;
+  }
+  legalHits = legalRes.contactsUpserted;
+  foundCount += legalRes.contactsUpserted;
+  offSiteHits = extRes.hitsCount;
+  foundCount += extRes.contactsUpserted;
 
-  // Free LinkedIn company + AI-adjudicated named executive discovery
-  const liRes = await discoverLinkedinProfilesForBrand(pool, workspaceId, {
-    id: brand.id,
-    canonicalName: brand.canonicalName,
-    domain: brand.domain,
-    linkedinUrl: brandCtxRow?.linkedin_url || '',
-    hqCountry,
-    icpSegment: brand.icpSegment,
-  }).catch(() => ({ foundCount: 0, companyLinkedinUrl: brandCtxRow?.linkedin_url || '' }));
-  foundCount += liRes.foundCount;
-
-  // Free off-storefront PR / Podcast / Social corporate footprint
-  if (verifiedNow < 2 && brand.domain) {
-    const ext = await discoverExternalPrSocialContacts(
-      pool,
-      workspaceId,
-      brand.id,
-      brand.canonicalName,
-      brand.domain,
-      isCustomerSupportEmail,
-    ).catch(() => ({ hitsCount: 0, contactsUpserted: 0 }));
-    offSiteHits = ext.hitsCount;
-    foundCount += ext.contactsUpserted;
+  // Skip LinkedIn discovery if brand already has >= 2 verified DELIVERABLE executive emails
+  verifiedNow = await countVerifiedExecEmails(pool, workspaceId, brand.id);
+  if (verifiedNow < 2) {
+    const liRes = await discoverLinkedinProfilesForBrand(pool, workspaceId, {
+      id: brand.id,
+      canonicalName: brand.canonicalName,
+      domain: brand.domain,
+      linkedinUrl: brandCtxRow?.linkedin_url || '',
+      hqCountry,
+      icpSegment: brand.icpSegment,
+    }).catch(() => ({ foundCount: 0, companyLinkedinUrl: brandCtxRow?.linkedin_url || '' }));
+    foundCount += liRes.foundCount;
   }
 
   // Verify UNCHECKED emails using FREE direct SMTP first, then BounceBan (for Catch-All) / MillionVerifier
@@ -2131,8 +2145,10 @@ export async function verifyOpportunityContacts(
       deliverability: string;
       linkedin_url: string;
       source_url: string;
+      tenure_status: string | null;
+      verified_at: string | null;
     }>(
-      `SELECT id, full_name, job_title, seniority_role, email, deliverability, linkedin_url, source_url
+      `SELECT id, full_name, job_title, seniority_role, email, deliverability, linkedin_url, source_url, tenure_status, verified_at
        FROM contacts
        WHERE workspace_id = $1 AND brand_id = $2 AND COALESCE(rejected_by_user, FALSE) = FALSE
        ORDER BY created_at ASC`,
@@ -2154,8 +2170,30 @@ export async function verifyOpportunityContacts(
   let domainCatchAll = false;
   let brandSmtpMailboxCheckOk = false;
 
-  // 1. Verify all existing contact emails (Free direct SMTP first; escalate Catch-All/ambiguous to BounceBan or MillionVerifier)
-  const emailContacts = contacts.filter((c) => c.email && !isCustomerSupportEmail(c.email));
+  // 1. Verify contact emails (skip already-DELIVERABLE, already-INVALID, recently-verified <7d, GENERIC_FALLBACK & LIKELY_DEPARTED to prevent re-burning credits)
+  const SEVEN_DAYS_MS = 7 * 86_400_000;
+  const nowMs = Date.now();
+  const emailContacts = contacts.filter((c) => {
+    if (!c.email || isCustomerSupportEmail(c.email)) return false;
+    if (c.seniority_role === 'GENERIC_FALLBACK' || c.tenure_status === 'LIKELY_DEPARTED') return false;
+    if (c.deliverability === 'DELIVERABLE') {
+      deliverable++;
+      return false;
+    }
+    if (c.deliverability === 'INVALID') {
+      invalid++;
+      return false;
+    }
+    if (c.verified_at) {
+      const vMs = Date.parse(c.verified_at);
+      if (Number.isFinite(vMs) && nowMs - vMs < SEVEN_DAYS_MS && ['CATCH_ALL', 'MX_VALID'].includes(c.deliverability)) {
+        if (c.deliverability === 'CATCH_ALL') catchAll++;
+        else mxValid++;
+        return false;
+      }
+    }
+    return true;
+  });
   const byDomain = new Map<string, typeof emailContacts>();
   for (const c of emailContacts) {
     const dom = c.email.split('@')[1]?.toLowerCase() || '';
@@ -2377,24 +2415,26 @@ export async function verifyOpportunityContacts(
     )
     .slice(0, 2);
 
-  for (const exec of tenureTargets) {
-    try {
-      const hits = await searchSearxng(`"${exec.full_name}" "${brandHint}" linkedin`, 4);
-      const evalRes = evaluateExecutiveTenureFromHits(exec.full_name, brandHint, brandDomain || null, hits);
-      tenureChecks[exec.id] = { fullName: exec.full_name, ...evalRes };
-      if (evalRes.status !== 'UNCONFIRMED') {
-        await pool.query(
-          `UPDATE contacts
-           SET tenure_status = $2,
-               confidence_score = CASE WHEN $2 = 'LIKELY_DEPARTED' THEN LEAST(COALESCE(confidence_score, 50), 20) ELSE GREATEST(COALESCE(confidence_score, 50), 85) END
-           WHERE id = $1`,
-          [exec.id, evalRes.status],
-        );
+  await Promise.all(
+    tenureTargets.map(async (exec) => {
+      try {
+        const hits = await searchSearxng(`"${exec.full_name}" "${brandHint}" linkedin`, 4);
+        const evalRes = evaluateExecutiveTenureFromHits(exec.full_name, brandHint, brandDomain || null, hits);
+        tenureChecks[exec.id] = { fullName: exec.full_name, ...evalRes };
+        if (evalRes.status !== 'UNCONFIRMED') {
+          await pool.query(
+            `UPDATE contacts
+             SET tenure_status = $2,
+                 confidence_score = CASE WHEN $2 = 'LIKELY_DEPARTED' THEN LEAST(COALESCE(confidence_score, 50), 20) ELSE GREATEST(COALESCE(confidence_score, 50), 85) END
+             WHERE id = $1`,
+            [exec.id, evalRes.status],
+          );
+        }
+      } catch {
+        // best-effort tenure check
       }
-    } catch {
-      // best-effort tenure check
-    }
-  }
+    }),
+  );
 
   const parts: string[] = [];
   const methodLabel =

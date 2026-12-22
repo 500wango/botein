@@ -5,6 +5,18 @@ import http from 'node:http';
 import https from 'node:https';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { getConfig } from '../config.ts';
+import { Semaphore, TtlLruCache, withTimeout } from './concurrency.ts';
+
+// Reusable keep-alive agents eliminate redundant TCP + TLS handshakes when probing multiple paths on the same brand
+const HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 48, keepAliveMsecs: 15_000 });
+const HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 48, keepAliveMsecs: 15_000 });
+
+const DNS_CACHE_TTL_MS = 5 * 60_000;
+const dnsCache = new TtlLruCache<string, Array<{ address: string; family: number }>>(2000, DNS_CACHE_TTL_MS);
+const fetchCache = new TtlLruCache<string, SafeFetchResult>(280, 5 * 60_000);
+const inflightFetches = new Map<string, Promise<SafeFetchResult>>();
+const aisaSearchSem = new Semaphore(4);
+const inflightSearches = new Map<string, Promise<SearxngHit[]>>();
 
 const BLOCKED_NETS = new BlockList();
 for (const [net, prefix] of [
@@ -55,14 +67,24 @@ export function validatePublicUrl(raw: string): URL {
 }
 
 export async function resolveSafeRecords(hostname: string) {
-  const records = await lookup(hostname, { all: true, verbatim: true });
+  const key = hostname.toLowerCase();
+  const cached = dnsCache.get(key);
+  if (cached) return cached;
+
+  const records = await withTimeout(
+    lookup(key, { all: true, verbatim: true }),
+    4_000,
+    `dns:${key}`,
+  );
   if (!records.length) throw new Error(`DNS returned no records for ${hostname}`);
   for (const r of records) {
     if (isBlockedIp(r.address)) {
       throw new Error(`Blocked private/reserved IP ${r.address} for ${hostname}`);
     }
   }
-  return records.sort((a, b) => (isIP(a.address) === 4 ? 0 : 1) - (isIP(b.address) === 4 ? 0 : 1));
+  const sorted = records.sort((a, b) => (isIP(a.address) === 4 ? 0 : 1) - (isIP(b.address) === 4 ? 0 : 1));
+  dnsCache.set(key, sorted);
+  return sorted;
 }
 
 function decompressBody(buf: Buffer, encodingHeader: string | undefined): Buffer {
@@ -82,91 +104,145 @@ export interface SafeFetchResult {
 
 export async function safePublicFetch(
   inputUrl: string,
-  { timeoutMs = 9000, maxBytes = 2 * 1024 * 1024, accept = 'application/json,text/html,text/plain,*/*' } = {},
+  {
+    timeoutMs = 9000,
+    maxBytes = 2 * 1024 * 1024,
+    accept = 'application/json,text/html,text/plain,*/*',
+    bypassCache = false,
+  } = {},
 ): Promise<SafeFetchResult> {
-  let current = validatePublicUrl(inputUrl);
-  for (let hop = 0; hop <= 3; hop++) {
-    const records = await resolveSafeRecords(current.hostname);
-    const transport = current.protocol === 'https:' ? https : http;
-    let redirectLocation: string | null = null;
-    let lastErr: Error | null = null;
-
-    for (const rec of records) {
-      try {
-        const res = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; raw: Buffer }>((resolve, reject) => {
-          const family = isIP(rec.address) === 6 ? 6 : 4;
-          const req = transport.request(
-            {
-              protocol: current.protocol,
-              hostname: current.hostname,
-              port: current.protocol === 'https:' ? 443 : 80,
-              path: `${current.pathname}${current.search}`,
-              method: 'GET',
-              headers: {
-                'User-Agent': DEFAULT_UA,
-                Accept: accept,
-                'Accept-Encoding': 'gzip, deflate, br',
-                'Accept-Language': 'en-US,en;q=0.9',
-              },
-              lookup: (_host, opts, cb) => {
-                if (opts?.all) cb(null, [{ address: rec.address, family }]);
-                else cb(null, rec.address, family);
-              },
-            },
-            async (resp) => {
-              const status = resp.statusCode || 0;
-              if ([301, 302, 303, 307, 308].includes(status) && resp.headers.location) {
-                resp.resume();
-                redirectLocation = resp.headers.location;
-                resolve({ status, headers: resp.headers, raw: Buffer.alloc(0) });
-                return;
-              }
-              try {
-                const chunks: Buffer[] = [];
-                let total = 0;
-                for await (const chunk of resp) {
-                  total += chunk.length;
-                  if (total > maxBytes) {
-                    resp.destroy();
-                    reject(new Error(`Response exceeded ${maxBytes} bytes`));
-                    return;
-                  }
-                  chunks.push(chunk as Buffer);
-                }
-                resolve({ status, headers: resp.headers, raw: Buffer.concat(chunks) });
-              } catch (e) {
-                reject(e);
-              }
-            },
-          );
-          req.setTimeout(timeoutMs, () => {
-            req.destroy(new Error(`Timeout fetching ${current.href}`));
-          });
-          req.on('error', reject);
-          req.end();
-        });
-
-        if (redirectLocation) {
-          current = validatePublicUrl(new URL(redirectLocation, current.href).href);
-          break;
-        }
-
-        const decoded = decompressBody(res.raw, res.headers['content-encoding']);
-        return {
-          status: res.status,
-          finalUrl: current.href,
-          contentType: String(res.headers['content-type'] || ''),
-          body: decoded.toString('utf8'),
-        };
-      } catch (err) {
-        lastErr = err instanceof Error ? err : new Error(String(err));
-      }
-    }
-
-    if (redirectLocation) continue;
-    throw lastErr || new Error(`Failed to fetch ${current.href}`);
+  const initial = validatePublicUrl(inputUrl);
+  const cacheKey = `${initial.href}::${accept}`;
+  if (!bypassCache) {
+    const cached = fetchCache.get(cacheKey);
+    if (cached) return cached;
+    const inflight = inflightFetches.get(cacheKey);
+    if (inflight) return inflight;
   }
-  throw new Error(`Too many redirects for ${inputUrl}`);
+
+  const runFetch = async (): Promise<SafeFetchResult> => {
+    let current = initial;
+    // Enforce a hard total wall-clock budget across all hops & DNS records so stalled hosts never hang for 80-160s
+    const deadlineAt = Date.now() + Math.max(timeoutMs, Math.min(timeoutMs * 2, 22_000));
+
+    for (let hop = 0; hop <= 3; hop++) {
+      const remainingTotal = deadlineAt - Date.now();
+      if (remainingTotal <= 250) throw new Error(`Total fetch deadline exceeded for ${inputUrl}`);
+
+      const records = await resolveSafeRecords(current.hostname);
+      const transport = current.protocol === 'https:' ? https : http;
+      const agent = current.protocol === 'https:' ? HTTPS_AGENT : HTTP_AGENT;
+      let redirectLocation: string | null = null;
+      let lastErr: Error | null = null;
+
+      // Try at most 2 IP records (e.g. primary IPv4 + fallback) instead of iterating 8+ dead CDN IPs
+      for (const rec of records.slice(0, 2)) {
+        const hopTimeout = Math.max(1200, Math.min(timeoutMs, deadlineAt - Date.now()));
+        if (hopTimeout <= 250) break;
+        try {
+          const res = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; raw: Buffer }>((resolve, reject) => {
+            const family = isIP(rec.address) === 6 ? 6 : 4;
+            let settled = false;
+            const finish = (err: unknown, val?: { status: number; headers: http.IncomingHttpHeaders; raw: Buffer }) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(wallTimer);
+              if (err) reject(err);
+              else resolve(val!);
+            };
+
+            const req = transport.request(
+              {
+                agent,
+                protocol: current.protocol,
+                hostname: current.hostname,
+                port: current.protocol === 'https:' ? 443 : 80,
+                path: `${current.pathname}${current.search}`,
+                method: 'GET',
+                headers: {
+                  'User-Agent': DEFAULT_UA,
+                  Accept: accept,
+                  'Accept-Encoding': 'gzip, deflate, br',
+                  'Accept-Language': 'en-US,en;q=0.9',
+                },
+                lookup: (_host, opts, cb) => {
+                  if (opts?.all) cb(null, [{ address: rec.address, family }]);
+                  else cb(null, rec.address, family);
+                },
+              },
+              async (resp) => {
+                const status = resp.statusCode || 0;
+                if ([301, 302, 303, 307, 308].includes(status) && resp.headers.location) {
+                  resp.resume();
+                  redirectLocation = resp.headers.location;
+                  finish(null, { status, headers: resp.headers, raw: Buffer.alloc(0) });
+                  return;
+                }
+                try {
+                  const chunks: Buffer[] = [];
+                  let total = 0;
+                  for await (const chunk of resp) {
+                    total += chunk.length;
+                    if (total > maxBytes) {
+                      resp.destroy();
+                      finish(new Error(`Response exceeded ${maxBytes} bytes`));
+                      return;
+                    }
+                    chunks.push(chunk as Buffer);
+                  }
+                  finish(null, { status, headers: resp.headers, raw: Buffer.concat(chunks) });
+                } catch (e) {
+                  finish(e);
+                }
+              },
+            );
+
+            const wallTimer = setTimeout(() => {
+              req.destroy(new Error(`Wall-clock timeout fetching ${current.href}`));
+            }, hopTimeout);
+            wallTimer.unref?.();
+
+            req.setTimeout(hopTimeout, () => {
+              req.destroy(new Error(`Timeout fetching ${current.href}`));
+            });
+            req.on('error', (err) => finish(err));
+            req.end();
+          });
+
+          if (redirectLocation) {
+            current = validatePublicUrl(new URL(redirectLocation, current.href).href);
+            break;
+          }
+
+          const decoded = decompressBody(res.raw, res.headers['content-encoding']);
+          const result: SafeFetchResult = {
+            status: res.status,
+            finalUrl: current.href,
+            contentType: String(res.headers['content-type'] || ''),
+            body: decoded.toString('utf8'),
+          };
+          // Cache successful 2xx HTML/JSON payloads under 600KB so resolver + storefront probe + audit never triple-fetch
+          if (!bypassCache && res.status >= 200 && res.status < 300 && result.body.length <= 600_000) {
+            fetchCache.set(cacheKey, result);
+          }
+          return result;
+        } catch (err) {
+          lastErr = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+
+      if (redirectLocation) continue;
+      throw lastErr || new Error(`Failed to fetch ${current.href}`);
+    }
+    throw new Error(`Too many redirects for ${inputUrl}`);
+  };
+
+  if (bypassCache) return runFetch();
+  const p = runFetch().finally(() => {
+    if (inflightFetches.get(cacheKey) === p) inflightFetches.delete(cacheKey);
+  });
+  inflightFetches.set(cacheKey, p);
+  return p;
 }
 
 export interface SearxngHit {
@@ -219,30 +295,34 @@ function setSearchCache(key: string, hits: SearxngHit[]): void {
 /**
  * Precision-preserving tiered routing classifier:
  * High-precision executive / LinkedIn / email / trademark / customs queries MUST hit AIsa Google SERP first
- * for maximum accuracy; broad discovery queries try free local SearXNG first and auto-escalate to AIsa on low recall.
+ * for maximum accuracy; broad discovery queries (including job hiring / market discovery) try free local
+ * SearXNG first and auto-escalate to AIsa only on low recall.
  */
 export function isHighPrecisionSearchQuery(query: string): boolean {
   const q = String(query || '').trim();
   if (!q) return false;
   return (
     /site:(?:linkedin\.com|importyeti\.com|trademarkia\.com)/i.test(q) ||
-    /\blinkedin\b/i.test(q) ||
     /"@[a-z0-9.-]+"/i.test(q) ||
-    /\b(?:PR Newswire|Business Wire|Co-Founder|Supply Chain)\b/i.test(q)
+    /\b(?:PR Newswire|Business Wire)\b/i.test(q)
   );
 }
 
 /**
- * Unified Web Search Dispatcher (zero accuracy compromise):
- * - High-precision queries (LinkedIn / execs / emails / customs / trademarks): AIsa SerpApi/Smart Search FIRST -> local SearXNG fallback.
- * - Broad discovery queries: Free local SearXNG FIRST -> auto-escalate to AIsa if < 3 hits or rate-limited.
+ * Unified Web Search Dispatcher (decoupled lanes + in-flight dedup):
+ * - Local SearXNG calls remain paced behind `searxngQueue` so self-hosted engines never rate-limit.
+ * - Paid AIsa Google SERP calls run on an independent bounded semaphore (`aisaSearchSem`, 4 concurrent)
+ *   so they are NEVER blocked behind local SearXNG's 1.1s throttle!
  */
 export async function searchSearxng(query: string, limit = 15): Promise<SearxngHit[]> {
   const cacheKey = `${query}::${limit}`;
   const cached = searxngCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < 15 * 60_000) {
+  if (cached && Date.now() - cached.ts < SEARCH_CACHE_TTL_MS) {
     return cached.hits;
   }
+
+  const existingInflight = inflightSearches.get(cacheKey);
+  if (existingInflight) return existingInflight;
 
   const fetchLocalSearxngOnce = async (extraParams = ''): Promise<{
     hits: SearxngHit[];
@@ -256,7 +336,7 @@ export async function searchSearxng(query: string, limit = 15): Promise<SearxngH
     const endpoint = `${searchBaseUrl}/search?q=${encodeURIComponent(query)}&format=json${extraParams}`;
     const res = await fetch(endpoint, {
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(12_000),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw new Error(`SearXNG HTTP ${res.status}`);
     const data = (await res.json()) as {
@@ -274,19 +354,23 @@ export async function searchSearxng(query: string, limit = 15): Promise<SearxngH
     return { hits, unresponsive: data.unresponsive_engines || [] };
   };
 
-  const tryLocalSearxng = async (): Promise<SearxngHit[]> => {
-    try {
-      let out = await fetchLocalSearxngOnce('');
-      if (out.hits.length === 0) {
-        out = await fetchLocalSearxngOnce('&engines=bing');
-      }
-      if (out.hits.length === 0 && out.unresponsive.length >= 2) {
+  const tryLocalSearxng = (): Promise<SearxngHit[]> => {
+    const queued = searxngQueue.then(async () => {
+      try {
+        let out = await fetchLocalSearxngOnce('');
+        if (out.hits.length === 0) {
+          out = await fetchLocalSearxngOnce('&engines=bing');
+        }
+        if (out.hits.length === 0 && out.unresponsive.length >= 2) {
+          return [];
+        }
+        return out.hits;
+      } catch {
         return [];
       }
-      return out.hits;
-    } catch {
-      return [];
-    }
+    }, () => [] as SearxngHit[]);
+    searxngQueue = queued.catch(() => undefined);
+    return queued;
   };
 
   const runTask = async (): Promise<SearxngHit[]> => {
@@ -294,16 +378,18 @@ export async function searchSearxng(query: string, limit = 15): Promise<SearxngH
     const highPrecision = isHighPrecisionSearchQuery(query);
 
     if (highPrecision) {
-      // High-precision path: AIsa Google SERP first for full accuracy, local SearXNG fallback
+      // High-precision path: AIsa Google SERP runs on its own concurrent lane (never blocked by SearXNG queue!)
       if (runtime.aisaSearchFn) {
-        const aisaHits = await runtime.aisaSearchFn(query, limit).catch(() => []);
+        const aisaHits = await aisaSearchSem
+          .run(() => runtime.aisaSearchFn!(query, limit))
+          .catch(() => []);
         if (aisaHits.length > 0) {
           setSearchCache(cacheKey, aisaHits);
           return aisaHits;
         }
       }
       const localHits = await tryLocalSearxng();
-      if (localHits.length > 0) setSearchCache(cacheKey, localHits);
+      setSearchCache(cacheKey, localHits);
       return localHits;
     }
 
@@ -314,18 +400,22 @@ export async function searchSearxng(query: string, limit = 15): Promise<SearxngH
       return localHits;
     }
     if (runtime.aisaSearchFn) {
-      const aisaHits = await runtime.aisaSearchFn(query, limit).catch(() => []);
+      const aisaHits = await aisaSearchSem
+        .run(() => runtime.aisaSearchFn!(query, limit))
+        .catch(() => []);
       if (aisaHits.length > 0) {
         setSearchCache(cacheKey, aisaHits);
         return aisaHits;
       }
     }
-    if (localHits.length > 0) setSearchCache(cacheKey, localHits);
+    setSearchCache(cacheKey, localHits);
     return localHits;
   };
 
-  const p = searxngQueue.then(runTask, runTask);
-  searxngQueue = p.catch(() => undefined);
+  const p = runTask().finally(() => {
+    if (inflightSearches.get(cacheKey) === p) inflightSearches.delete(cacheKey);
+  });
+  inflightSearches.set(cacheKey, p);
   return p;
 }
 

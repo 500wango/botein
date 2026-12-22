@@ -1,10 +1,13 @@
 import type pg from 'pg';
+import { mapWithConcurrency } from '../lib/concurrency.ts';
 import {
   cleanDisplayBrandName,
   detectCategoriesFromText,
   detectGiantParent,
   detectIndustrialCleaningEntity,
   detectSelfManufacturer,
+  isGarbageOrGenericBrandName,
+  normalizeCompanyName,
   upsertBrandEntity,
   upsertSignal,
   upsertSku,
@@ -679,27 +682,31 @@ export async function runTradeShowAndNewReleasesSync(
 
   // 1. If AIsa API is configured, pull Amazon US newest / trending listings directly
   const aisaCreds = await getAisaAmazonCredentials(pool, workspaceId);
-  if (aisaCreds && (await reserveBudget(pool, workspaceId, 'DATAFORSEO_AMAZON', 0.04))) {
+  if (aisaCreds && (await reserveBudget(pool, workspaceId, 'TRADE_SHOW_NEW_RELEASES', 0.04))) {
     try {
       const res = await callAisaDataForSeo<{
         items?: Array<{ asin?: string; title?: string; brand?: string; url?: string; price_from?: number }>;
       }>(aisaCreds, 'merchant/amazon/products/live/advanced', [
         {
-          keyword: 'laundry pods OR laundry sheets OR scent booster beads',
+          keyword: 'laundry detergent pods',
           location_code: 2840,
           language_code: 'en_US',
           sort_by: 'newest',
           depth: 20,
         },
       ]);
-      await reconcileReservedBudget(pool, workspaceId, 'DATAFORSEO_AMAZON', 0.04, res.cost || 0.03);
+      await reconcileReservedBudget(pool, workspaceId, 'TRADE_SHOW_NEW_RELEASES', 0.04, res.cost || 0.03);
       for (const item of res.data.items || []) {
         if (!item.asin || !item.title) continue;
         const validated = validateAmazonProductCandidate({ asin: item.asin, title: item.title });
         if (!validated) continue;
         const bName = (item.brand || validated.title.split(/\s+/)[0] || '').trim();
-        if (!bName || bName.length < 3 || /^\d/.test(bName)) continue;
-        if (detectGiantParent(bName).isGiant || detectSelfManufacturer(bName).isSelfMfg) {
+        if (!bName || bName.length < 3 || /^\d/.test(bName) || isGarbageOrGenericBrandName(bName).isGarbage) continue;
+        if (
+          detectGiantParent(bName).isGiant ||
+          detectSelfManufacturer(bName).isSelfMfg ||
+          detectIndustrialCleaningEntity(bName, validated.title).isIndustrial
+        ) {
           excludedGiants++;
           continue;
         }
@@ -713,7 +720,7 @@ export async function runTradeShowAndNewReleasesSync(
         });
       }
     } catch (e) {
-      await reconcileReservedBudget(pool, workspaceId, 'DATAFORSEO_AMAZON', 0.04, 0);
+      await reconcileReservedBudget(pool, workspaceId, 'TRADE_SHOW_NEW_RELEASES', 0.04, 0);
       errors.push(`AIsa New Releases: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
@@ -738,16 +745,23 @@ export async function runTradeShowAndNewReleasesSync(
   }
 
   const seen = new Set<string>();
-  let qualified = 0;
-
+  const uniqueCands: Array<TradeShowOrNewReleaseParsed & { key: string }> = [];
   for (const cand of candidates) {
-    if (brandIds.length >= maxLeads) break;
-    const key = cand.brandName.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (isGarbageOrGenericBrandName(cand.brandName).isGarbage) continue;
+    const key = normalizeCompanyName(cand.brandName);
     if (!key || seen.has(key)) continue;
     seen.add(key);
+    uniqueCands.push({ ...cand, key });
+  }
+  let qualified = 0;
+
+  await mapWithConcurrency(uniqueCands.slice(0, maxLeads * 2), 4, async (cand) => {
+    if (brandIds.length >= maxLeads) return;
+    const key = cand.key;
 
     try {
       const resolved = await resolveEntityWebsiteAndLinkedin(cand.brandName, 'laundry home care fragrance');
+      if (brandIds.length >= maxLeads) return;
       let brandId = '';
       if (resolved.domain) {
         const probed = await probeStorefrontDomain(pool, workspaceId, resolved.domain, {
@@ -756,7 +770,7 @@ export async function runTradeShowAndNewReleasesSync(
         }).catch(() => null);
         if (probed?.excludedGiant) {
           excludedGiants++;
-          continue;
+          return;
         }
         if (probed) brandId = probed.brandId;
       }
@@ -776,7 +790,7 @@ export async function runTradeShowAndNewReleasesSync(
         });
         if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(up.icpSegment)) {
           excludedGiants++;
-          continue;
+          return;
         }
         brandId = up.id;
       }
@@ -810,12 +824,14 @@ export async function runTradeShowAndNewReleasesSync(
         dedupKey: `tsnr:${cand.signalType.toLowerCase()}:${key}`,
       });
 
-      qualified++;
-      brandIds.push(brandId);
+      if (brandIds.length < maxLeads) {
+        qualified++;
+        brandIds.push(brandId);
+      }
     } catch (e) {
       errors.push(`${cand.brandName}: ${e instanceof Error ? e.message : String(e)}`);
     }
-  }
+  });
 
   return { discovered: candidates.length, qualified, excludedGiants, brandIds, errors };
 }
@@ -914,60 +930,76 @@ export async function runCpscRecallMonitorSync(
 
   const twoYearsAgo = new Date(Date.now() - 2 * 365 * 86_400_000).toISOString().slice(0, 10);
 
-  // 1. Official US CPSC SaferProducts Open Data REST JSON API (free, no key)
-  for (const term of ['laundry', 'detergent', 'dishwasher']) {
-    try {
-      const url = `https://www.saferproducts.gov/RestWebServices/Recall?format=json&ProductName=${encodeURIComponent(term)}&RecallDateStart=${twoYearsAgo}`;
-      const res = await safePublicFetch(url, { timeoutMs: 12_000, maxBytes: 4 * 1024 * 1024, accept: 'application/json' });
-      if (res.status === 200 && res.body.trim().startsWith('[')) {
-        const raw = JSON.parse(res.body) as CpscRecallRaw[];
-        parsedLeads.push(...parseCpscRecallRecords(raw));
-      }
-    } catch (e) {
-      errors.push(`CPSC API (${term}): ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-
-  // 2. Supplement with NY 1,4-Dioxane / Child-Resistant Packaging compliance transition news RSS
-  try {
-    const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent('("1,4-dioxane" OR "child-resistant packaging" OR "CPSC recall") ("laundry detergent" OR "detergent pods" OR "laundry")')}&hl=en-US&gl=US&ceid=US:en`;
-    const rssRes = await safePublicFetch(rssUrl, { timeoutMs: 10_000, accept: 'application/rss+xml,application/xml,text/xml' });
-    if (rssRes.status === 200) {
-      const items = parseGoogleNewsRssItems(rssRes.body);
-      for (const item of items.slice(0, 8)) {
-        const m = item.title.match(/^([A-Z][A-Za-z0-9\s&'.-]{2,38}?)\s+(?:Recalls|Issues\s+Recall|Pulls|Reformulates)\b/i);
-        if (!m) continue;
-        const bName = m[1].trim();
-        if (detectGiantParent(bName).isGiant || detectSelfManufacturer(bName).isSelfMfg) {
-          excludedGiants++;
-          continue;
+  // 1 & 2. Run Official US CPSC REST API calls + Compliance RSS concurrently
+  await Promise.all([
+    ...['laundry', 'detergent', 'dishwasher'].map(async (term) => {
+      try {
+        const url = `https://www.saferproducts.gov/RestWebServices/Recall?format=json&ProductName=${encodeURIComponent(term)}&RecallDateStart=${twoYearsAgo}`;
+        const res = await safePublicFetch(url, { timeoutMs: 12_000, maxBytes: 4 * 1024 * 1024, accept: 'application/json' });
+        if (res.status === 200 && res.body.trim().startsWith('[')) {
+          const raw = JSON.parse(res.body) as CpscRecallRaw[];
+          parsedLeads.push(...parseCpscRecallRecords(raw));
         }
-        parsedLeads.push({
-          brandName: bName,
-          recallNumber: 'COMPLIANCE_NEWS',
-          recallDate: item.pubDate ? new Date(item.pubDate).toISOString().slice(0, 10) : '',
-          title: item.title.slice(0, 220),
-          hazardSummary: `${item.source ? `[${item.source}] ` : ''}${item.title}`,
-          unitsAffected: '',
-          sourceUrl: item.link,
-        });
+      } catch (e) {
+        errors.push(`CPSC API (${term}): ${e instanceof Error ? e.message : String(e)}`);
       }
-    }
-  } catch (e) {
-    errors.push(`Compliance RSS: ${e instanceof Error ? e.message : String(e)}`);
-  }
+    }),
+    (async () => {
+      try {
+        const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent('("1,4-dioxane" OR "child-resistant packaging" OR "CPSC recall") ("laundry detergent" OR "detergent pods" OR "laundry")')}&hl=en-US&gl=US&ceid=US:en`;
+        const rssRes = await safePublicFetch(rssUrl, { timeoutMs: 10_000, accept: 'application/rss+xml,application/xml,text/xml' });
+        if (rssRes.status === 200) {
+          const items = parseGoogleNewsRssItems(rssRes.body);
+          for (const item of items.slice(0, 8)) {
+            const m = item.title.match(/^([A-Z][A-Za-z0-9\s&'.-]{2,38}?)\s+(?:Recalls|Issues\s+Recall|Pulls|Reformulates)\b/i);
+            if (!m) continue;
+            const bName = m[1].trim();
+            if (isGarbageOrGenericBrandName(bName).isGarbage) continue;
+            if (
+              detectGiantParent(bName).isGiant ||
+              detectSelfManufacturer(bName).isSelfMfg ||
+              detectIndustrialCleaningEntity(bName, item.title).isIndustrial
+            ) {
+              excludedGiants++;
+              continue;
+            }
+            const parsedDateMs = item.pubDate ? Date.parse(item.pubDate) : NaN;
+            const safeRecallDate = Number.isFinite(parsedDateMs) ? new Date(parsedDateMs).toISOString().slice(0, 10) : '';
+            parsedLeads.push({
+              brandName: bName,
+              recallNumber: 'COMPLIANCE_NEWS',
+              recallDate: safeRecallDate,
+              title: item.title.slice(0, 220),
+              hazardSummary: `${item.source ? `[${item.source}] ` : ''}${item.title}`,
+              unitsAffected: '',
+              sourceUrl: item.link,
+            });
+          }
+        }
+      } catch (e) {
+        errors.push(`Compliance RSS: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    })(),
+  ]);
 
   const seenBrands = new Set<string>();
-  let qualified = 0;
-
+  const uniqueLeads: Array<ParsedCpscRecallLead & { key: string }> = [];
   for (const lead of parsedLeads) {
-    if (brandIds.length >= maxLeads) break;
-    const key = lead.brandName.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (isGarbageOrGenericBrandName(lead.brandName).isGarbage) continue;
+    const key = normalizeCompanyName(lead.brandName);
     if (!key || seenBrands.has(key)) continue;
     seenBrands.add(key);
+    uniqueLeads.push({ ...lead, key });
+  }
+  let qualified = 0;
+
+  await mapWithConcurrency(uniqueLeads.slice(0, maxLeads * 2), 4, async (lead) => {
+    if (brandIds.length >= maxLeads) return;
+    const key = lead.key;
 
     try {
       const resolved = await resolveEntityWebsiteAndLinkedin(lead.brandName, 'laundry detergent cleaning');
+      if (brandIds.length >= maxLeads) return;
       let brandId = '';
       if (resolved.domain) {
         const probed = await probeStorefrontDomain(pool, workspaceId, resolved.domain, {
@@ -976,7 +1008,7 @@ export async function runCpscRecallMonitorSync(
         }).catch(() => null);
         if (probed?.excludedGiant) {
           excludedGiants++;
-          continue;
+          return;
         }
         if (probed) brandId = probed.brandId;
       }
@@ -995,7 +1027,7 @@ export async function runCpscRecallMonitorSync(
         });
         if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(up.icpSegment)) {
           excludedGiants++;
-          continue;
+          return;
         }
         brandId = up.id;
       }
@@ -1018,12 +1050,14 @@ export async function runCpscRecallMonitorSync(
         dedupKey: `cpsc:${lead.recallNumber}:${key}`,
       });
 
-      qualified++;
-      brandIds.push(brandId);
+      if (brandIds.length < maxLeads) {
+        qualified++;
+        brandIds.push(brandId);
+      }
     } catch (e) {
       errors.push(`${lead.brandName}: ${e instanceof Error ? e.message : String(e)}`);
     }
-  }
+  });
 
   return { discovered: parsedLeads.length, qualified, excludedGiants, brandIds, errors };
 }

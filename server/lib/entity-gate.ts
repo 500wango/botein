@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
 import type pg from 'pg';
+import { TtlLruCache } from './concurrency.ts';
+
+const wsExclusionsCache = new TtlLruCache<string, string[]>(64, 60_000);
+
+export function clearWorkspaceExclusionsCache(workspaceId?: string): void {
+  if (workspaceId) wsExclusionsCache.delete(workspaceId);
+  else wsExclusionsCache.clear();
+}
 import type { ProductCategory } from '../config.ts';
 
 export type IcpSegment =
@@ -33,17 +41,17 @@ interface GiantRule {
 const FMCG_GIANT_RULES: GiantRule[] = [
   {
     parent: 'Procter & Gamble (P&G)',
-    names: /\b(procter\s*&?\s*gamble|p&g|tide\b|gain\b|ariel\b|bold\s*(?:2in1|all\s*in|platinum|pods|washing)?|dash\s*(?:pods|all\s*in|lessive|detersivo)?|daz\b|lenor\b|fairy\b|downy\b|bounce\b|cascade\b|dawn\b|9\s*elements|dreft|ivory\s*snow|febreze|swiffer|mr\.?\s*clean|アリエール|ボールド|レノア)\b|(?:アリエール|ボールド|レノア|ダウニー)/i,
+    names: /\b(procter\s*&?\s*gamble|p&g|tide\b|gain\b|ariel\b|bold\s+(?:2in1|all\s*in|platinum|pods|washing|detergent|gel)|dash\s+(?:pods|all\s*in|lessive|detersivo|detergent|washing)|daz\b|lenor\b|fairy\b|downy\b|bounce\b|cascade\b|dawn\b|9\s*elements|dreft|ivory\s*snow|febreze|swiffer|mr\.?\s*clean|アリエール|ボールド|レノア)\b|^(?:bold|dash)$|(?:アリエール|ボールド|レノア|ダウニー)/i,
     domains: ['pg.com', 'tide.com', 'gain.com', 'ariel.co.uk', 'ariel.de', 'ariel.fr', 'bold.co.uk', 'cascadeclean.com', 'downy.com', 'lenor.de', '9elements.com', 'febreze.com', 'swiffer.com', 'mrclean.com'],
   },
   {
     parent: 'Henkel AG',
-    names: /\b(henkel|persil|perwoll\b|spee\b|weißer\s*riese|weisser\s*riese|le\s*chat\b|x-?tra\s*(?:lessive|pods|caps)?|dixan\b|vernel\b|all\s*free\s*clear|all\s*detergent|snuggle|purex|sun\s*detergent|cold\s*power|dynamo\b|somat\b|bref\b|pril\b)\b|(?:퍼실)/i,
+    names: /\b(henkel|persil|perwoll\b|spee\b|weißer\s*riese|weisser\s*riese|le\s*chat\b|x-?tra\s+(?:lessive|pods|caps|laundry|detergent)|dixan\b|vernel\b|all\s*free\s*clear|all\s*detergent|snuggle|purex|sun\s*detergent|cold\s*power|dynamo\b|somat\b|bref\b|pril\b)\b|(?:퍼실)/i,
     domains: ['henkel.com', 'persillaundry.com', 'persil.de', 'persil.fr', 'perwoll.de', 'perwoll.si', 'all-laundry.com', 'snuggle.com', 'purex.com', 'spee.com', 'weisserriese.de', 'dixan.it', 'coldpower.com.au'],
   },
   {
     parent: 'Unilever',
-    names: /\b(unilever|seventh\s*generation|omo\b|skip\b|coral\b|surf\s*(?:laundry|excel|pods|capsules)?|comfort\s*fabric|love\s+home\s+and\s+planet|breeze\s*(?:power|detergent|capsules|pods)?|rinso\b|robijn\b|sunil\b|ala\s*deter|via\s+(?:color|colour|duo|sensitive|white|black|tvätt|vask))\b|^(?:k[öø]p\s+|kj[øö]p\s+)?(?:via|neutral|love\s+home)(?:\s+(?:color|colour|duo|sensitive|white|black|tvätt|vask|laundry|detergent|kapsler|pods?))?$/i,
+    names: /\b(unilever|seventh\s*generation|omo\b|skip\s+(?:lessive|ultimate|capsules|pods|detergent)|coral\s+(?:waschmittel|optimal|black|color|pods|capsules)|surf\s+(?:laundry|excel|pods|capsules|washing|detergent)|comfort\s*fabric|love\s+home\s+and\s+planet|breeze\s+(?:power|detergent|capsules|pods|liquid|excel)|rinso\b|robijn\b|sunil\b|ala\s*deter|via\s+(?:color|colour|duo|sensitive|white|black|tvätt|vask))\b|^(?:k[öø]p\s+|kj[øö]p\s+)?(?:via|neutral|skip|coral|surf|breeze|love\s+home)(?:\s+(?:color|colour|duo|sensitive|white|black|tvätt|vask|laundry|detergent|kapsler|pods?))?$/i,
     domains: ['unilever.com', 'seventhgeneration.com', 'lovehomeandplanet.com', 'omo.com', 'omo.com.au', 'skip.fr', 'coral.de', 'robijn.nl', 'via.se', 'via.no', 'neutral.no', 'neutral.se', 'neutral.dk', 'neutral.nl'],
   },
   {
@@ -83,7 +91,7 @@ const FMCG_GIANT_RULES: GiantRule[] = [
   },
   {
     parent: 'Amway / Industrial Chemical & Mega Retail Private Labels',
-    names: /\b(amway|ecolab|sysco\b|zep\s*manufacturing|acuity\s*brands|kirkland\s*signature|costco\s*wholesale|great\s*value|walmart\b|up\s*&\s*up|target\s*(?:brands|corporation)|amazon\.com\s*services|amazon\s*basics|whole\s*foods(?:\s*market)?|presto!|sam'?s\s*west|member'?s\s*mark|berkley\s*jensen|bj'?s\s*wholesale|cvs\s*health|walgreens\b|kroger\b|tesco\b|sainsbury'?s|morrisons\b|marks\s*(?:&|and)\s*spencer|m&s\b|asda\b|aldi\b|tandil\b|almat\b|lidl\b|formil\b|carrefour\b|e\.?leclerc|auchan\b|mercadona|bosque\s*verde|denkmit|dm-?drogerie|rossmann|domol\b|rewe\b|edeka\b|gut\s*&\s*günstig|woolworths\b|coles\b|topvalu|aeon\b|seven\s*&\s*i|boots\s*uk|dollar\s*general|dollar\s*tree|family\s*dollar|kimberly-clark|bissell\s*homecare|whirlpool\s*corporation|kraft\s*heinz)\b|(?:トップバリュ|イオン)/i,
+    names: /\b(amway|ecolab|sysco\b|zep\s*manufacturing|acuity\s*brands|kirkland\s*signature|costco\s*wholesale|great\s*value|walmart\b|up\s*&\s*up|target\s*(?:brands|corporation)|amazon\.com\s*services|amazon\s*basics|whole\s*foods(?:\s*market)?|presto!|sam'?s\s*west|member'?s\s*mark|berkley\s*jensen|bj'?s\s*wholesale|cvs\s*health|walgreens\b|kroger\b|tesco\b|sainsbury'?s|morrisons\b|marks\s*(?:&|and)\s*spencer|m&s\b|asda\b|aldi\b|tandil\b|almat\b|lidl\b|formil\b|carrefour\b|e\.?leclerc|auchan\b|mercadona|bosque\s*verde|denkmit|dm-?drogerie|rossmann|domol\b|rewe\b|edeka\b|gut\s*&\s*günstig|woolworths\b|coles\b|topvalu|aeon\b|seven\s*&\s*i|boots\s*uk|dollar\s*general|dollar\s*tree|family\s*dollar|kimberly-clark|bissell\s*homecare|whirlpool\s*corporation|kraft\s*heinz)\b|(?:トップバリュ|イオン(?:リテール|株式会社|トップバリュ|モール))/i,
     domains: ['amway.com', 'ecolab.com', 'sysco.com', 'zep.com', 'costco.com', 'walmart.com', 'target.com', 'amazon.com', 'wholefoodsmarket.com', 'bjs.com', 'cvs.com', 'walgreens.com', 'kroger.com', 'samsclub.com', 'tesco.com', 'morrisons.com', 'morrisons-corporate.com', 'marksandspencer.com', 'aldi.us', 'aldi.co.uk', 'aldi-sued.de', 'aldi-nord.de', 'lidl.com', 'lidl.de', 'asda.com', 'carrefour.com', 'carrefour.fr', 'e.leclerc', 'auchan.fr', 'mercadona.es', 'dm.de', 'rossmann.de', 'rewe.de', 'edeka.de', 'woolworths.com.au', 'coles.com.au', 'aeon.info', 'dollargeneral.com', 'dollartree.com'],
   },
 ];
@@ -92,7 +100,8 @@ const NON_BRAND_HOST_SUFFIXES = [
   'amazon.com', 'amazon.co.uk', 'amazon.de', 'amazon.fr', 'amazon.it', 'amazon.es', 'amazon.ca',
   'amazon.com.au', 'amazon.co.jp', 'amazon.nl', 'amazon.com.be', 'amazon.pl', 'amazon.se', 'amazon.sg', 'amazon.ae',
   'amazon.sa', 'amazon.eg', 'amazon.com.tr', 'amazon.com.mx', 'amazon.com.br',
-  'walmart.com', 'target.com', 'ebay.com', 'ebay.co.uk', 'ebay.de', 'etsy.com', 'costco.com',
+  'walmart.com', 'walmart.ca', 'target.com', 'ebay.com', 'ebay.co.uk', 'ebay.de', 'ebay.fr', 'ebay.it', 'ebay.es', 'ebay.ca', 'ebay.com.au',
+  'etsy.com', 'costco.com', 'costco.ca', 'aliexpress.com', 'temu.com',
   'shopee.sg', 'shopee.com.my', 'shopee.co.th', 'shopee.co.id', 'shopee.ph', 'shopee.vn',
   'lazada.sg', 'lazada.com.my', 'lazada.co.th', 'lazada.co.id', 'lazada.com.ph', 'lazada.vn',
   'coupang.com', 'naver.com', 'rakuten.co.jp', 'bol.com', 'allegro.pl', 'noon.com',
@@ -101,18 +110,20 @@ const NON_BRAND_HOST_SUFFIXES = [
   'rozetka.com.ua', 'ozon.ru', 'wildberries.ru', 'market.yandex.ru', 'mimovrste.com',
   'pigu.lt', '220.lv', 'kaup24.ee', 'ananas.rs', 'ananas.mk', 'kuantokusta.pt', 'olx.ba',
   'mercadolibre.com.mx', 'mercadolivre.com.br', 'tokopedia.com', 'tiki.vn', 'blibli.com',
-  'grove.co', 'thrivemarket.com', 'instacart.com', 'kroger.com', 'walgreens.com', 'cvs.com',
+  'grove.co', 'thrivemarket.com', 'iherb.com', 'vitacost.com', 'faire.com', 'ewg.org', 'instacart.com', 'kroger.com', 'walgreens.com', 'cvs.com',
+  'idealo.de', 'idealo.co.uk', 'idealo.fr', 'idealo.it', 'idealo.es', 'pricerunner.com', 'pricerunner.se', 'pricerunner.dk', 'ceneo.pl',
   'epa.gov', 'usda.gov', 'uspto.gov', 'uspto.report', 'trademarkia.com', 'importyeti.com',
   'govtribe.com', 'buyboard.com', 'wbparts.com', 'highergov.com', 'sam.gov', 'usaspending.gov', 'abilityone.gov',
   'dnb.com', 'buzzfile.com', 'opencorporates.com', 'zoominfo.com', 'crunchbase.com', 'bloomberg.com',
   'thomasnet.com', 'kompass.com', 'manta.com', 'yellowpages.com', 'pitchbook.com',
-  'linkedin.com', 'facebook.com', 'instagram.com', 'tiktok.com', 'youtube.com', 'reddit.com',
+  'prnewswire.com', 'businesswire.com', 'globenewswire.com', 'accesswire.com',
+  'linkedin.com', 'facebook.com', 'instagram.com', 'tiktok.com', 'youtube.com', 'reddit.com', 'pinterest.com', 'x.com', 'twitter.com',
   'nytimes.com', 'wirecutter.com', 'thespruce.com', 'goodhousekeeping.com', 'consumerreports.org',
   'forbes.com', 'wikipedia.org', 'britannica.com', 'merriam-webster.com', 'cambridge.org', 'dictionary.com', 'yelp.com', 'trustpilot.com', 'bbb.org',
   'google.com', 'go.com', 'yahoo.com', 'yahoo.co.jp', 'jauce.com', 'wish.com', 'imdb.com', 'wellsfargo.com', 'whatsinproducts.com', 'ddsdiscounts.com',
   'alibaba.com', 'made-in-china.com', 'globalsources.com', 'lancco.com', 'startupworld.com',
   'heureka.sk', 'heureka.cz', 'wasmiddelaanbieding.nl', 'blackfriday.com', 'bigcenters.rs',
-  'gmail.com', 'googlemail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'live.com', 'icloud.com', 'aol.com', 'protonmail.com', 'proton.me', 'me.com', 'msn.com',
+  'gmail.com', 'googlemail.com', 'hotmail.com', 'outlook.com', 'live.com', 'icloud.com', 'aol.com', 'protonmail.com', 'proton.me', 'me.com', 'msn.com',
 ];
 
 export function isNonBrandDirectoryHost(host: string): boolean {
@@ -132,8 +143,11 @@ export function normalizeDomain(raw: string | null | undefined): string {
     const u = new URL(withProto);
     let host = u.hostname.toLowerCase();
     if (host.startsWith('www.')) host = host.slice(4);
-    if (host.startsWith('shop.') && host.split('.').length >= 3) host = host.slice(5);
-    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,15}$/.test(host)) return '';
+    const parts = host.split('.');
+    if (parts.length >= 3 && /^(?:shop|store|us|uk|eu|ca|m)$/.test(parts[0])) {
+      host = parts.slice(1).join('.');
+    }
+    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)*\.(?:[a-z]{2,15}|xn--[a-z0-9-]{2,24})$/.test(host)) return '';
     return host;
   } catch {
     return '';
@@ -141,11 +155,18 @@ export function normalizeDomain(raw: string | null | undefined): string {
 }
 
 export function normalizeCompanyName(raw: string | null | undefined): string {
-  return String(raw || '')
+  const base = String(raw || '')
+    .normalize('NFKC')
     .toLowerCase()
-    .replace(/[®™©‡]/g, ' ')
+    .replace(/[®™©‡]/g, ' ');
+  // Strip Latin diacritics (Grüne -> grune, Çamaşır -> camasir) while preserving CJK/KR/AR/Cyrillic/TH scripts
+  const folded = base
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFC');
+  return folded
     .replace(/\b(llc|l\.l\.c\.|inc|inc\.|incorporated|corp|corporation|co\.?|ltd|limited|lp|l\.p\.|gmbh|pty|plc|brands?|holdings?|group|enterprises?|products?|international|usa|us)\b/g, ' ')
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -450,14 +471,14 @@ export function assessLocalBrandOrigin(input: {
   if (dom && inferred === target && (input.storefrontVerified || channels.includes('LOCAL_RETAIL') || !dom.endsWith('.com'))) {
     return 'VERIFIED_LOCAL';
   }
-  if (dom && input.storefrontVerified && (inferred === target || target === 'US')) {
+  if (dom && input.storefrontVerified && (inferred === target || (target === 'US' && !ccTld))) {
     return 'VERIFIED_LOCAL';
   }
   if (channels.includes('LOCAL_RETAIL') && dom && (!ccTld || ccTld === target)) {
     return 'VERIFIED_LOCAL';
   }
 
-  // Regional match (e.g., European brand selling across Europe, NA, SEA/AU, or MENA/North Africa/Turkey)
+  // Regional match (e.g., European brand selling across Europe, NA, SEA/ANZ, or MENA/North Africa/Turkey)
   const euSet = new Set([
     'UK', 'DE', 'FR', 'IT', 'ES', 'PT', 'NL', 'BE', 'AT', 'CH', 'IE', 'LU', 'MC', 'LI',
     'SE', 'NO', 'DK', 'FI', 'IS', 'EE', 'LV', 'LT', 'GR', 'CY', 'MT', 'SM', 'AD', 'VA',
@@ -465,7 +486,7 @@ export function assessLocalBrandOrigin(input: {
     'UA', 'MD', 'BY',
   ]);
   const naSet = new Set(['US', 'CA']);
-  const seaSet = new Set(['SG', 'MY', 'TH', 'ID', 'PH', 'VN', 'AU']);
+  const seaSet = new Set(['SG', 'MY', 'TH', 'ID', 'PH', 'VN', 'AU', 'NZ']);
   const menaSet = new Set(['EG', 'DZ', 'MA', 'TR', 'AE', 'SA']);
   if (
     dom &&
@@ -511,7 +532,7 @@ const PLACEHOLDER_EMAIL_LOCAL_RE =
   /^(?:first|last|first[._-]last|last[._-]first|firstname|lastname|fname|lname|flast|f[._-]last|firstl|first[._-]l|yourname|your[._-]name|fullname|full[._-]name|name|username|user|email|example|sample|test|demo|john[._-]doe|jane[._-]doe|jdoe|janedoe|johndoe|xxx|placeholder|emailaddress|myemail|someone)$/;
 
 const GENERIC_NON_PERSON_LOCAL_RE =
-  /^(?:info|hello|contact|contactus|contact-us|concierge|press|media|pr|publicrelations|team|hi|hey|office|admin|general|inquiries|inquiry|questions|ask|chat|feedback|socialfeedback|social|marketing|events|careers|jobs|hr|recruiting|affiliate|affiliates|influencer|influencers|ambassador|ambassadors|creators?|community|store|shop|mail|email|news|newsletter|family|smiles|thegoat|goat|laundryguru|guru|clean|cleaning|customer|customers|customercare|support-team|help-desk|hello-there|welcome|connect|reachout|sayhi|sayhello|talk|speak|webmaster|hostmaster|devops|tech|it|finance|accounting|invoice|invoices|shipping|warehouse|returns|warranty|quality|sustainability|impact|giving|donations|charity|editorial|blog|content|design|studio|creative|brand|digital|ecom|ecommerce|online|orders|orderstatus|members?|membership|vip|club|rewards|loyalty|nyc|la|sf|chicago|vancouver|toronto|calgary|edmonton|ottawa|montreal|london|manchester|sydney|melbourne|brisbane|perth|auckland|austin|miami|seattle|boston|dallas|houston|denver|portland|atlanta|brooklyn|paris|berlin|munich|hamburg|stockholm|oslo|copenhagen|amsterdam|dublin|singapore|dubai|tokyo|seoul)$/;
+  /^(?:info|hello|contact|contactus|contact-us|concierge|press|media|pr|publicrelations|team|hi|hey|office|admin|general|inquiries|inquiry|questions|ask|chat|feedback|socialfeedback|social|marketing|events|careers|jobs|hr|recruiting|affiliate|affiliates|influencer|influencers|ambassador|ambassadors|creators?|community|store|shop|mail|email|news|newsletter|family|smiles|thegoat|goat|laundryguru|guru|clean|cleaning|customer|customers|customercare|support|help|helpdesk|care|service|services|center|desk|policy|privacy|legal|billing|order|orders|sales|support-team|help-desk|hello-there|welcome|connect|reachout|sayhi|sayhello|talk|speak|webmaster|hostmaster|devops|tech|it|finance|accounting|invoice|invoices|shipping|warehouse|returns|warranty|quality|sustainability|impact|giving|donations|charity|editorial|blog|content|design|studio|creative|brand|digital|ecom|ecommerce|online|orderstatus|members?|membership|vip|club|rewards|loyalty|nyc|la|sf|chicago|vancouver|toronto|calgary|edmonton|ottawa|montreal|london|manchester|sydney|melbourne|brisbane|perth|auckland|austin|miami|seattle|boston|dallas|houston|denver|portland|atlanta|brooklyn|paris|berlin|munich|hamburg|stockholm|oslo|copenhagen|amsterdam|dublin|singapore|dubai|tokyo|seoul)$/;
 
 export function isHardGenericEmailLocal(email: string): boolean {
   const local = String(email || '').trim().toLowerCase().split('@')[0] || '';
@@ -605,6 +626,12 @@ export function classifyEmailAddress(
 
   if (
     /^(support|help|helpdesk|care|customercare|cs|service|customerservice|returns|orders|order|billing|accounts?payable|ar|ap|noreply|no-reply|donotreply|privacy|legal|dmca|compliance|accessibility|ada|security|abuse|postmaster|mailer-daemon|unsubscribe|recipient|newsletter|notifications?|kontakt|kundenservice|datenschutz|sav)$/.test(
+      local,
+    ) ||
+    /(?:^|[-_.])(support|helpdesk|customercare|customerservice|noreply|no-reply|donotreply|privacy|dmca|unsubscribe|mailer-daemon|postmaster|kundenservice|datenschutz)(?:$|[-_.])/.test(
+      local,
+    ) ||
+    /^(?:customer|client|order|orders|member|guest|shipping|return|returns|billing|legal|compliance|privacy)[-_.]?(?:support|help|care|service|desk|center|policy|notice|team|inquiries)$/.test(
       local,
     )
   ) {
@@ -778,14 +805,15 @@ export function detectSelfManufacturer(
   }
 
   if (pageText) {
-    // Ignore explicit outsourcing/testing/fulfillment-warehouse statements so asset-light brands aren't falsely flagged
+    // Ignore explicit outsourcing/negation/testing/fulfillment-warehouse statements so asset-light brands aren't falsely flagged
     const cleaned = pageText
-      .replace(/\b(third[- ]party\s+(?:testing|lab|facilities)|manufacturing\s+partners|contract\s+manufacturers?\s+we\s+partner|partner\s+factories|co-?manufacturers?\s+we\s+work\s+with)\b/gi, ' ')
+      .replace(/\b(?:we\s+(?:do\s+not|don'?t)\s+(?:own|operate)\s+(?:any\s+)?(?:factories|manufacturing\s+(?:plants?|facilities))|no\s+own\s+(?:factory|manufacturing)|keine\s+eigene\s+(?:produktion|fabrik)|notre\s+partenaire\s+industriel)\b/gi, ' ')
+      .replace(/\b(third[- ]party\s+(?:testing|lab|facilities|manufactur(?:er|ing))|manufacturing\s+partners?|contract\s+manufacturers?\s+we\s+partner|partner\s+factories|co-?manufacturers?\s+we\s+work\s+with)\b/gi, ' ')
       .replace(/\b(?:left|leaves|leaving|ship(?:s|ped)?\s+from)\s+our\s+(?:warehouse|fulfillment\s+)?facility\b/gi, ' ')
       .replace(/\b(?:fulfillment|shipping|distribution|storage|3pl|logistics)\s+facilit(?:y|ies)\b/gi, ' ');
     const patterns = [
       /\b(?:we|our\s+company)\s+(?:own|operate)\s+(?:and\s+operate\s+)?(?:\d+\s+|our\s+own\s+)?(?:zero[- ]waste\s+)?(?:manufacturing\s+(?:facilit(?:y|ies)|plants?)|factories|production\s+(?:lines?|facilities|plants?))\b/i,
-      /\b(?:decades\s+of\s+manufacturing|all\s+our\s+facilities|zero[- ]waste\s+facilities|vertically\s+integrated\s+manufacturer|in-?house\s+manufacturing\s+(?:plant|facility|capabilities)|private\s+label\s+manufacturer|contract\s+manufacturing\s+(?:services|capabilities)|oem\s*\/?\s*odm\s+manufacturer)\b/i,
+      /\b(?:vertically\s+integrated\s+manufacturer|in-?house\s+manufacturing\s+(?:plant|facility|capabilities)|private\s+label\s+manufacturer|contract\s+manufacturing\s+(?:services|capabilities)|oem\s*\/?\s*odm\s+manufacturer)\b/i,
       /\b(?:made|manufactured|produced|blended|formulated\s+and\s+manufactured)\s+(?:in\s+(?:the\s+)?(?:usa|u\.s\.a\.|america|germany|europe|[a-z]+)\s+)?(?:in|at)\s+our\s+(?:own|family[- ]owned|zero[- ]waste|certified|state[- ]of[- ]the[- ]art)\s+(?:manufacturing\s+|production\s+)?(?:facilit(?:y|ies)|plants?|factory|factories|site)\b/i,
       /\bwe\s+manufacture\s+(?:all\s+(?:of\s+)?)?our\s+(?:own\s+)?(?:cleaning|laundry|detergent|household|personal\s+care)?\s*products\s+(?:in[- ]house|at\s+our\s+(?:own\s+)?(?:plant|factory|facility))\b/i,
       /\b(?:our\s+own\s+(?:manufacturing|production)\s+(?:plant|facility|facilities|factory)|manufactured\s+in[- ]house\s+(?:at|in)\s+our)\b/i,
@@ -801,9 +829,10 @@ export function detectSelfManufacturer(
       /(?:自社工場|自社製造工場|自社の工場で製造|자체\s*공장|자체\s*생산\s*공장|自有工厂|自建工厂|自有生产基地)/i,
     ];
     for (const pat of patterns) {
-      const m = cleaned.match(new RegExp(`.{0,40}${pat.source}.{0,60}`, 'i'));
-      if (m) {
-        return { isSelfMfg: true, reason: `官网披露自有生产设施 (${m[0].trim().slice(0, 110)})` };
+      const m = pat.exec(cleaned);
+      if (m && m.index !== undefined) {
+        const snippet = cleaned.slice(Math.max(0, m.index - 35), m.index + m[0].length + 55).trim();
+        return { isSelfMfg: true, reason: `官网披露自有生产设施 (${snippet.slice(0, 110)})` };
       }
     }
   }
@@ -811,23 +840,28 @@ export function detectSelfManufacturer(
   return { isSelfMfg: false, reason: '' };
 }
 
-/** Detect explicit parent-company ownership statements on About/Legal pages (e.g. "a Unilever brand", "part of Henkel"). */
+const GIANT_OWNERSHIP_PREFIX =
+  '(?:\\b(?:a|part\\s+of(?:\\s+the)?|owned\\s+by|subsidiary\\s+of|brand\\s+of|eine\\s+marke\\s+(?:von|der)|une\\s+marque\\s+(?:de|du|d\'))\\s+(?:(?:the|groupe|group|konzern)\\s+)?|(?:©|copyright)\\s*(?:\\d{4}\\s*)?)';
+
+const GIANT_OWNERSHIP_RULES: Array<{ parent: string; re: RegExp }> = [
+  { parent: 'Procter & Gamble (P&G)', re: new RegExp(`${GIANT_OWNERSHIP_PREFIX}(?:procter\\s*&?\\s*gamble|p&g)\\b`, 'i') },
+  { parent: 'Unilever', re: new RegExp(`${GIANT_OWNERSHIP_PREFIX}unilever\\b`, 'i') },
+  { parent: 'Henkel AG', re: new RegExp(`${GIANT_OWNERSHIP_PREFIX}henkel\\b`, 'i') },
+  { parent: 'SC Johnson', re: new RegExp(`${GIANT_OWNERSHIP_PREFIX}(?:s\\.?c\\.?\\s*johnson)\\b`, 'i') },
+  { parent: 'The Clorox Company', re: new RegExp(`${GIANT_OWNERSHIP_PREFIX}(?:the\\s+)?clorox\\s+company\\b`, 'i') },
+  { parent: 'Reckitt Benckiser', re: new RegExp(`${GIANT_OWNERSHIP_PREFIX}reckitt(?:\\s+benckiser)?\\b`, 'i') },
+  { parent: 'Church & Dwight', re: new RegExp(`${GIANT_OWNERSHIP_PREFIX}church\\s*&?\\s*dwight\\b`, 'i') },
+  { parent: 'Colgate-Palmolive', re: new RegExp(`${GIANT_OWNERSHIP_PREFIX}colgate[- ]palmolive\\b`, 'i') },
+  { parent: 'Kao / Lion (Japan FMCG Giants)', re: /(?:花王株式会社|ライオン株式会社|©\s*\d{0,4}\s*(?:kao\s+corp|lion\s+corp))/i },
+  { parent: 'LG H&H / Aekyung (Korea FMCG Giants)', re: /(?:주식회사\s*lg생활건강|애경산업|©\s*\d{0,4}\s*(?:lg\s*h&h|aekyung))/i },
+];
+
+/** Detect explicit parent-company ownership statements on About/Legal pages (multilingual EN/DE/FR/JP/KR). */
 export function detectGiantOwnershipDisclosure(pageText: string): { isGiant: boolean; parent: string; reason: string } {
   const text = String(pageText || '');
   if (!text) return { isGiant: false, parent: '', reason: '' };
-  const prefix = '(?:\\b(?:a|part\\s+of(?:\\s+the)?|owned\\s+by|subsidiary\\s+of|brand\\s+of)\\s+|(?:©|copyright)\\s*(?:\\d{4}\\s*)?)';
-  const rules: Array<{ parent: string; re: RegExp }> = [
-    { parent: 'Procter & Gamble (P&G)', re: new RegExp(`${prefix}(?:procter\\s*&?\\s*gamble|p&g)\\b`, 'i') },
-    { parent: 'Unilever', re: new RegExp(`${prefix}unilever\\b`, 'i') },
-    { parent: 'Henkel AG', re: new RegExp(`${prefix}henkel\\b`, 'i') },
-    { parent: 'SC Johnson', re: new RegExp(`${prefix}(?:s\\.?c\\.?\\s*johnson)\\b`, 'i') },
-    { parent: 'The Clorox Company', re: new RegExp(`${prefix}(?:the\\s+)?clorox\\s+company\\b`, 'i') },
-    { parent: 'Reckitt Benckiser', re: new RegExp(`${prefix}reckitt(?:\\s+benckiser)?\\b`, 'i') },
-    { parent: 'Church & Dwight', re: new RegExp(`${prefix}church\\s*&?\\s*dwight\\b`, 'i') },
-    { parent: 'Colgate-Palmolive', re: new RegExp(`${prefix}colgate[- ]palmolive\\b`, 'i') },
-  ];
-  for (const r of rules) {
-    const m = text.match(r.re);
+  for (const r of GIANT_OWNERSHIP_RULES) {
+    const m = r.re.exec(text);
     if (m) {
       return { isGiant: true, parent: r.parent, reason: `官网披露归属跨国巨头 (${r.parent}: ${m[0].trim()})` };
     }
@@ -904,7 +938,11 @@ export function detectGiantParent(
 export function classifyShipperType(shipperName: string): ShipperType {
   const text = String(shipperName || '').toLowerCase();
   if (!text) return 'UNKNOWN';
-  if (/(logistics|freight|forwarding|shipping|cargo|maritime|express|supply chain service|warehouse)/i.test(text)) {
+  if (
+    /(logistics|freight|forwarding|forwarder|shipping|cargo|maritime|express|supply chain service|warehouse|nvocc|customs\s*broker|brokerage|\b3pl\b|fulfillment|consolidat(?:or|ion)|intermodal|transport(?:ation)?|kuehne\s*\+?\s*nagel|expeditors|c\.?h\.?\s*robinson|flexport|db\s*schenker|\bdhl\b|\bups\s+scs\b|fedex\s+trade|\bdsv\b|bollore|ceva\b|geodis|maersk|damco|cosco\b|oocl\b|yusen|kintetsu|sinotrans|savino\s+del\s+bene|shipbob|shipmonk|\bgxo\b|\bxpo\b|ryder\s+supply|^to\s+(?:the\s+)?order\b)/i.test(
+      text,
+    )
+  ) {
     return 'LOGISTICS';
   }
   if (/(trading|imp\.?\s*&?\s*exp|import\s*(?:&|and)\s*export|commerce|merchandis|sourcing|intl\s*trade|international\s*trade|e-?commerce)/i.test(text)) {
@@ -1016,49 +1054,60 @@ export interface ClusteredDefect {
 const POSITIVE_REVIEW_PRAISE_RE =
   /\b(nothing\s+but\s+great\s+results?|works?\s+(?:great|amazing|wonderfully|well)|dissolves?\s+(?:easily|completely|well|fast|quickly|cleanly|great)|no\s+residue|zero\s+residue|never\s+(?:left|had)\s+(?:any\s+)?(?:residue|issues?|problems?))\b/i;
 
-const DEFECT_PATTERNS: Array<{ type: string; label: string; regex: RegExp; weight: number }> = [
+const DEFECT_PATTERNS: Array<{ type: string; label: string; regex: RegExp; negate?: RegExp; weight: number }> = [
   {
     type: 'DISSOLUTION_FAILURE',
     label: '冷水不溶 / 胶膜残留粘衣',
     regex: /\b(didn'?t\s*dissolve|did\s*not\s*dissolve|not\s*dissolv(?:e|ing)|doesn'?t\s*dissolve|won'?t\s*dissolve|never\s*dissolves?|fail(?:ed|s)?\s*to\s*dissolve|undissolved|cold\s*water\b[^.!?]{0,50}\b(?:residue|film|gunk|blob|not\s*dissolv|didn'?t\s*dissolv|undissolved)|(?:residue|film|gunk|blob|not\s*dissolv|didn'?t\s*dissolv|undissolved)[^.!?]{0,50}\bcold\s*water|plastic\s*residue|gunk|slimy\s*film|stuck\s*to\s*clothes|melted\s*blob|left\s*(?:a\s*)?(?:sticky\s*|plastic\s*)?film)\b/i,
+    negate: /\b(?:no|zero|without|never\s+(?:left|had))\s+(?:any\s+)?(?:plastic\s*|sticky\s*)?(?:residue|film|gunk)\b/i,
     weight: 24,
   },
   {
     type: 'LEAKAGE',
     label: '运输爆珠 / 袋内漏液',
-    regex: /\b(burst|busted|leak(?:ing|ed|s)?|popped|ruptured|exploded|mess\s*in\s*the\s*bag|oozing|sticky\s*mess)\b/i,
+    regex: /\b((?:pods?|pacs?|capsules?|packs?|them|several|half|many)\s+(?:were\s+|had\s+)?(?:burst|busted|popped|ruptured|exploded)|burst\s+(?:open|in\s+transit|in\s+the\s+(?:bag|box|mail)|during\s+shipping)|busted|leak(?:ing|ed|s)?|ruptured|exploded|mess\s*in\s*the\s*bag|oozing|sticky\s*mess)\b/i,
+    negate: /\b(?:never|not|didn'?t|no|zero)\s+(?:leak(?:ed|ing|s)?|burst|popped|ruptured)|burst\s+of\s+(?:fresh|scent|fragrance|clean)\b/i,
     weight: 23,
   },
   {
     type: 'CLUMPING',
     label: '受潮粘连 / 凝珠结块成团',
-    regex: /\b(stuck\s*together|clump(?:ed|ing|s)?|fused\s*together|melted\s*together|one\s*big\s*lump|brick|humid)\b/i,
+    regex: /\b(stuck\s*together|clump(?:ed|ing|s)?|fused\s*together|melted\s*together|one\s*big\s*lump|brick\s+of\s+pods|turned\s+into\s+a\s+brick|humid(?:ity)?\s+(?:ruined|clump|stuck|melt))\b/i,
+    negate: /\b(?:never|no|not|doesn'?t|didn'?t)\s+(?:clump(?:ed|ing|s)?|stick\s+together|stuck\s+together)\b/i,
     weight: 22,
   },
   {
     type: 'PACKAGING_DAMAGE',
     label: '包装破损 / 儿童锁或拉链易坏',
-    regex: /\b(zipper\s*broke|won'?t\s*reseal|child\s*lock|bag\s*ripped|broken\s*lid|crushed\s*box|package\s*opened|seal\s*broken)\b/i,
+    regex: /\b(zipper\s*(?:broke|broken|won'?t\s*close)|won'?t\s*reseal|child\s*lock\s*(?:broke|broken|hard|impossible|failed|doesn'?t\s*work)|bag\s*ripped|broken\s*lid|crushed\s*box|package\s*opened|seal\s*broken)\b/i,
     weight: 18,
   },
   {
     type: 'PERFORMANCE_ODOR',
     label: '留香过淡 / 去污不足或异味',
-    regex: /\b(no\s*scent|smells?\s*bad|chemical\s*smell|doesn'?t\s*clean|weak\s*clean|stain|stink|rancid)\b/i,
+    regex: /\b(no\s*scent|smells?\s*(?:bad|terrible|awful|weird|horrible)|chemical\s*smell|doesn'?t\s*clean|weak\s*clean|(?:didn'?t|doesn'?t|failed\s+to)\s+(?:remove|get\s+out)\s+stains?|left\s+(?:blue|white|oily)?\s*stains?|stink(?:s|y)?|rancid)\b/i,
     weight: 16,
   },
 ];
 
 export function clusterReviewDefects(reviews: ReviewItem[]): ClusteredDefect[] {
-  const lowReviews = reviews.filter(
-    (r) => r.rating <= 3 && r.text && r.text.trim().length > 10 && !POSITIVE_REVIEW_PRAISE_RE.test(r.text),
-  );
+  const lowReviews = reviews.filter((r) => {
+    if (r.rating > 3 || !r.text || r.text.trim().length <= 10) return false;
+    // Keep 1-2 star mixed reviews if they express explicit defects, even if they start with praise
+    if (POSITIVE_REVIEW_PRAISE_RE.test(r.text)) {
+      if (r.rating <= 2 && /\b(but|however|unfortunately|although)\b/i.test(r.text)) {
+        return true;
+      }
+      return false;
+    }
+    return true;
+  });
   if (!lowReviews.length) return [];
   const sampleSize = reviews.length;
   const results: ClusteredDefect[] = [];
 
   for (const pat of DEFECT_PATTERNS) {
-    const matched = lowReviews.filter((r) => pat.regex.test(r.text));
+    const matched = lowReviews.filter((r) => pat.regex.test(r.text) && !(pat.negate && pat.negate.test(r.text)));
     if (matched.length === 0) continue;
     const ratio = matched.length / Math.max(1, lowReviews.length);
     const boost = matched.length >= 3 ? 3 : 0;
@@ -1116,12 +1165,16 @@ export async function upsertBrandEntity(
   const garbage = isGarbageOrGenericBrandName(cleanedCanonicalName);
   const inferredCountry = input.hqCountry || inferMarketCountry(normDomain);
 
-  // Check workspace user-trained exclusion keywords
-  const wsRes = await pool.query<{ excluded_brand_patterns: string[] }>(
-    'SELECT excluded_brand_patterns FROM workspaces WHERE id = $1',
-    [workspaceId],
-  );
-  const customExclusions = wsRes.rows[0]?.excluded_brand_patterns || [];
+  // Check workspace user-trained exclusion keywords (cached 60s per workspace)
+  let customExclusions = wsExclusionsCache.get(workspaceId);
+  if (!customExclusions) {
+    const wsRes = await pool.query<{ excluded_brand_patterns: string[] }>(
+      'SELECT excluded_brand_patterns FROM workspaces WHERE id = $1',
+      [workspaceId],
+    );
+    customExclusions = wsRes.rows[0]?.excluded_brand_patterns || [];
+    wsExclusionsCache.set(workspaceId, customExclusions);
+  }
   const customExcluded = customExclusions.some((p) => {
     const clean = p.trim().toLowerCase();
     return clean && (normDomain === clean || normName.includes(clean));
@@ -1160,7 +1213,7 @@ export async function upsertBrandEntity(
       ).rows[0]
     : undefined;
 
-  // 2. Fuzzy pg_trgm corporate / alias resolution if not matched by domain
+  // 2. Fuzzy pg_trgm corporate / alias resolution (uses indexable `%` operator for GIN acceleration!)
   if (!existing && normName.length >= 3) {
     existing = (
       await pool.query<{ id: string; canonical_name: string; icp_segment: IcpSegment; normalized_domain: string | null }>(
@@ -1169,7 +1222,7 @@ export async function upsertBrandEntity(
          WHERE workspace_id = $1
            AND (
              normalized_name = $2
-             OR similarity(normalized_name, $2) >= 0.78
+             OR (normalized_name % $2 AND similarity(normalized_name, $2) >= 0.78)
              OR $3 = ANY(aliases)
            )
          ORDER BY (normalized_name = $2) DESC, similarity(normalized_name, $2) DESC
@@ -1243,7 +1296,6 @@ export async function upsertBrandEntity(
     );
 
     const row = updated.rows[0];
-    await linkCustomsByTrgm(pool, workspaceId, row.id, normName);
     return {
       id: row.id,
       icpSegment: row.icp_segment,
@@ -1286,7 +1338,7 @@ export async function upsertBrandEntity(
   );
 
   const row = inserted.rows[0];
-  await linkCustomsByTrgm(pool, workspaceId, row.id, normName);
+  await linkCustomsByTrgm(pool, workspaceId, row.id, normName, row.canonical_name, aliases);
   return {
     id: row.id,
     icpSegment: row.icp_segment,
@@ -1402,26 +1454,43 @@ export function isHouseholdCleaningCustomsCargo(
   return false;
 }
 
-async function linkCustomsByTrgm(pool: pg.Pool, workspaceId: string, brandId: string, normName: string) {
+async function linkCustomsByTrgm(
+  pool: pg.Pool,
+  workspaceId: string,
+  brandId: string,
+  normName: string,
+  canonicalName?: string,
+  knownAliases?: string[],
+) {
   if (!normName || normName.length < 4) return;
-  const brandMeta = await pool.query<{ canonical_name: string; aliases: string[] }>(
-    'SELECT canonical_name, aliases FROM brands WHERE id = $1 AND workspace_id = $2',
-    [brandId, workspaceId],
-  );
-  const canonical = brandMeta.rows[0]?.canonical_name || normName;
-  const aliases = brandMeta.rows[0]?.aliases || [];
+  let canonical = canonicalName || '';
+  let aliases = knownAliases || [];
+  if (!canonical) {
+    const brandMeta = await pool.query<{ canonical_name: string; aliases: string[] }>(
+      'SELECT canonical_name, aliases FROM brands WHERE id = $1 AND workspace_id = $2',
+      [brandId, workspaceId],
+    );
+    canonical = brandMeta.rows[0]?.canonical_name || normName;
+    aliases = brandMeta.rows[0]?.aliases || [];
+  }
 
   const candidates = await pool.query<{ id: string; consignee_raw: string; hs_code: string; product_desc: string }>(
     `SELECT id, consignee_raw, hs_code, product_desc
      FROM customs_shipments
      WHERE workspace_id = $1 AND brand_id IS NULL
-       AND (consignee_normalized = $2 OR similarity(consignee_normalized, $2) >= 0.72)`,
+       AND (consignee_normalized = $2 OR (consignee_normalized % $2 AND similarity(consignee_normalized, $2) >= 0.72))`,
     [workspaceId, normName],
   );
-  for (const row of candidates.rows) {
-    if (!doesCustomsConsigneeMatchBrand(row.consignee_raw, canonical, aliases)) continue;
-    if (!isHouseholdCleaningCustomsCargo(row.hs_code, row.product_desc, row.consignee_raw)) continue;
-    await pool.query('UPDATE customs_shipments SET brand_id = $1 WHERE id = $2', [brandId, row.id]);
+  const matchedIds = candidates.rows
+    .filter(
+      (row) =>
+        doesCustomsConsigneeMatchBrand(row.consignee_raw, canonical, aliases) &&
+        isHouseholdCleaningCustomsCargo(row.hs_code, row.product_desc, row.consignee_raw),
+    )
+    .map((r) => r.id);
+
+  if (matchedIds.length > 0) {
+    await pool.query('UPDATE customs_shipments SET brand_id = $1 WHERE id = ANY($2::uuid[])', [brandId, matchedIds]);
   }
 }
 
@@ -1741,7 +1810,14 @@ export async function upsertContact(
           : contact.sourceProvider
         : existingRow.source_provider || contact.sourceProvider;
 
-    const mergedConfidence = Math.max(existingRow.confidence_score || 50, computedConfidence);
+    // Allow confidence to downgrade cleanly when a contact is confirmed departed or email becomes invalid/blocked
+    const isNegativeSignal =
+      nextTenureIn === 'LIKELY_DEPARTED' ||
+      nextDeliverability === 'INVALID' ||
+      nextDeliverability === 'CS_BLOCKED';
+    const mergedConfidence = isNegativeSignal
+      ? Math.min(existingRow.confidence_score || 50, computedConfidence)
+      : Math.max(existingRow.confidence_score || 50, computedConfidence);
     const mergedTenure =
       nextTenureIn !== 'UNCONFIRMED'
         ? nextTenureIn

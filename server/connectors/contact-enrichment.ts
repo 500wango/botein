@@ -2,6 +2,7 @@ import { resolveMx } from 'node:dns/promises';
 import net from 'node:net';
 import type pg from 'pg';
 import { detectBlockedOrThinHtml, isBrowserFetchEnabled, safeBrowserRender } from '../lib/browser-fetch.ts';
+import { withTimeout } from '../lib/concurrency.ts';
 import { classifyEmailAddress, normalizeCompanyName, type SeniorityRole, upsertContact } from '../lib/entity-gate.ts';
 import { extractHtmlMetadata, htmlToText, safePublicFetch } from '../lib/ssrf.ts';
 
@@ -257,10 +258,19 @@ export function parseLegalAndTeamContacts(
     if (existing) {
       if (!existing.linkedinUrl) existing.linkedinUrl = liUrl;
     } else {
+      const idx = html.indexOf(slug);
+      const ctx = idx >= 0 ? html.slice(Math.max(0, idx - 180), idx + 220) : '';
+      const inferredRole: SeniorityRole = /\b(founder|co-?founder|ceo|chief executive|owner|president)\b/i.test(ctx)
+        ? 'FOUNDER'
+        : /\b(sourcing|procurement|purchasing|buyer)\b/i.test(ctx)
+          ? 'SOURCING'
+          : /\b(product|r&d|formulat|packaging)\b/i.test(ctx)
+            ? 'PRODUCT_DEV'
+            : 'OPS_SUPPLY_CHAIN';
       contacts.push({
         fullName,
-        jobTitle: 'Team Page Profile',
-        seniorityRole: 'FOUNDER',
+        jobTitle: inferredRole === 'FOUNDER' ? 'Founder / Leadership (Team Page)' : 'Team Page Profile',
+        seniorityRole: inferredRole,
         email: '',
         linkedinUrl: liUrl,
         sourceUrl: pageUrl,
@@ -435,10 +445,17 @@ export function parseUkCompaniesHouseSearchHtml(
 
     const normCand = normalizeCompanyName(rawName);
     const compactCand = normCand.replace(/\s+/g, '');
+    const targetTokens = normTarget.split(/\s+/).filter(Boolean);
+    const candTokens = normCand.split(/\s+/).filter(Boolean);
+    const isStrongTokenPrefix =
+      targetTokens.length >= 1 &&
+      candTokens.length >= targetTokens.length &&
+      targetTokens.every((t, idx) => candTokens[idx] === t) &&
+      (targetTokens.length >= 2 || compactTarget.length >= 6);
     if (
       normCand === normTarget ||
       compactCand === compactTarget ||
-      (compactTarget.length >= 5 && (compactCand.startsWith(compactTarget) || compactTarget.startsWith(compactCand)))
+      isStrongTokenPrefix
     ) {
       const addrMatch = tail.match(/-\s*([0-9A-Za-z][^|]{8,120}?(?:[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}))/);
       return {
@@ -697,6 +714,7 @@ async function runSmtpSession(
     let smtpReachable = false;
 
     const socket = net.createConnection({ host: mxHost, port: 25 });
+    socket.setTimeout(timeoutMs);
     const timer = setTimeout(() => finish(), timeoutMs);
 
     const finish = () => {
@@ -713,6 +731,7 @@ async function runSmtpSession(
     };
 
     let buffer = '';
+    let replyLines: string[] = [];
     let step: 'BANNER' | 'EHLO' | 'MAIL_FROM' | 'CATCH_ALL' | 'RCPT' = 'BANNER';
     let emailIdx = 0;
     const randomProbe = `zz_nonexist_check_${Math.floor(100000 + Math.random() * 899999)}@${domain}`;
@@ -730,7 +749,7 @@ async function runSmtpSession(
         if (code !== 220) return finish();
         smtpReachable = true;
         step = 'EHLO';
-        sendLine('EHLO verify.botein.local');
+        sendLine('EHLO mail-check.lancco.com');
         return;
       }
       if (step === 'EHLO') {
@@ -783,11 +802,14 @@ async function runSmtpSession(
       buffer = lines.pop() || '';
       for (const line of lines) {
         if (!line) continue;
-        // Multi-line SMTP reply continues with `250-...` and terminates with `250 ...`
+        // Accumulate multi-line SMTP reply (`250-...` / `550-...`) and emit full message on terminating `NNN `
         const m = line.match(/^(\d{3})([ -])(.*)$/);
         if (!m) continue;
+        replyLines.push(m[3]);
         if (m[2] === ' ') {
-          handleReply(Number(m[1]), m[3]);
+          const fullMsg = replyLines.join(' ');
+          replyLines = [];
+          handleReply(Number(m[1]), fullMsg);
           if (settled) return;
         }
       }
@@ -812,7 +834,7 @@ export async function probeDomainEmailsViaSmtp(
 
   let mxRecords: Array<{ exchange: string; priority: number }> = [];
   try {
-    mxRecords = await resolveMx(cleanDom);
+    mxRecords = await withTimeout(resolveMx(cleanDom), 4000, 'MX resolve timeout');
   } catch {
     const verdicts: Record<string, SmtpEmailVerdict> = {};
     for (const e of cleanEmails) verdicts[e] = 'NO_MX';
@@ -826,11 +848,44 @@ export async function probeDomainEmailsViaSmtp(
   }
 
   mxRecords.sort((a, b) => a.priority - b.priority);
-  const mxHost = mxRecords[0].exchange;
-  const session = await runSmtpSession(mxHost, cleanDom, cleanEmails.slice(0, 8));
+  const cappedEmails = cleanEmails.slice(0, 24);
+  const allVerdicts: Record<string, SmtpEmailVerdict> = {};
+  for (const e of cleanEmails) allVerdicts[e] = 'MX_VALID';
+
+  let mxHost = mxRecords[0].exchange;
+  let smtpReachable = false;
+  let isCatchAll = false;
+  let mailboxValidationSupported = false;
+
+  const chunks: string[][] = cappedEmails.length === 0 ? [[]] : [];
+  for (let i = 0; i < cappedEmails.length; i += 8) {
+    chunks.push(cappedEmails.slice(i, i + 8));
+  }
+
+  for (let ci = 0; ci < chunks.length; ci++) {
+    let session = await runSmtpSession(mxHost, cleanDom, chunks[ci]);
+    // Fall back to secondary MX if primary is unreachable on first chunk
+    if (ci === 0 && !session.smtpReachable && mxRecords.length > 1) {
+      mxHost = mxRecords[1].exchange;
+      session = await runSmtpSession(mxHost, cleanDom, chunks[ci]);
+    }
+    smtpReachable = smtpReachable || session.smtpReachable;
+    isCatchAll = isCatchAll || session.isCatchAll;
+    mailboxValidationSupported = mailboxValidationSupported || session.mailboxValidationSupported;
+    Object.assign(allVerdicts, session.verdicts);
+    if (session.isCatchAll) {
+      for (const e of cleanEmails) allVerdicts[e] = 'CATCH_ALL';
+      break;
+    }
+    if (!session.smtpReachable) break;
+  }
+
   return {
     mxHost,
-    ...session,
+    smtpReachable,
+    isCatchAll,
+    mailboxValidationSupported,
+    verdicts: allVerdicts,
   };
 }
 
@@ -879,6 +934,14 @@ export function evaluateExecutiveTenureFromHits(
   const brandStem = cleanBrand.replace(/[^a-z0-9]/g, '');
   const domStem = (domain || '').replace(/^www\./i, '').split('.')[0]?.toLowerCase().replace(/[^a-z0-9]/g, '') || '';
 
+  const escapedBrand = cleanBrand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const departedRe = new RegExp(
+    `\\b(?:former|formerly|ex[-\\s]|previously|past|departed)\\b[^.\\n]{0,45}\\b${escapedBrand}\\b|\\b${escapedBrand}\\b[^.\\n]{0,25}\\(20\\d{2}\\s*[-–—]\\s*20(?:1\\d|2[0-6])\\)`,
+    'i',
+  );
+
+  // Scan ALL matching hits for departure evidence BEFORE returning ACTIVE_CONFIRMED
+  let firstActiveEvidence = '';
   for (const h of hits) {
     const text = `${h.title} ${h.content}`;
     const lower = text.toLowerCase();
@@ -889,15 +952,16 @@ export function evaluateExecutiveTenureFromHits(
       (domStem.length >= 4 && compact.includes(domStem));
     if (!nameMatched || !brandMatched) continue;
 
-    const escapedBrand = cleanBrand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const departedRe = new RegExp(
-      `\\b(?:former|ex[-\\s]|previously|past)\\b[^.\\n]{0,45}\\b${escapedBrand}\\b|\\b${escapedBrand}\\b[^.\\n]{0,25}\\(20\\d{2}\\s*[-–—]\\s*20(?:1\\d|2[0-4])\\)`,
-      'i',
-    );
     if (departedRe.test(text)) {
       return { status: 'LIKELY_DEPARTED', evidence: h.title.slice(0, 120) };
     }
-    return { status: 'ACTIVE_CONFIRMED', evidence: h.title.slice(0, 120) };
+    if (!firstActiveEvidence) {
+      firstActiveEvidence = h.title.slice(0, 120);
+    }
+  }
+
+  if (firstActiveEvidence) {
+    return { status: 'ACTIVE_CONFIRMED', evidence: firstActiveEvidence };
   }
 
   return { status: 'UNCONFIRMED', evidence: '' };

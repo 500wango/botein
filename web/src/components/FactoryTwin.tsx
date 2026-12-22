@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ArrowsClockwise, EnvelopeSimple, Key, Plus, ShieldCheck, Trash, UsersThree } from '@phosphor-icons/react';
 import { api, CATEGORY_ZH, COUNTRY_META, type SessionState, type SolutionCard } from '../api';
+import { fetchCached, getCached, invalidateCache } from '../lib/cache';
 
 interface FactoryTwinProps {
   onToast: (msg: string, isErr?: boolean) => void;
@@ -40,12 +41,26 @@ interface MailboxView {
   last_checked_at: string | null;
 }
 
+interface FactoryCacheData {
+  profile: FactoryProfile;
+  solution_cards: SolutionCard[];
+  mailboxes: MailboxView[];
+  members: WorkspaceUserView[];
+}
+
 export function FactoryTwin({ onToast, currentUser }: FactoryTwinProps) {
   const isOwner = currentUser?.role === 'OWNER';
-  const [profile, setProfile] = useState<FactoryProfile | null>(null);
-  const [cards, setCards] = useState<SolutionCard[]>([]);
-  const [mailboxes, setMailboxes] = useState<MailboxView[]>([]);
-  const [members, setMembers] = useState<WorkspaceUserView[]>([]);
+  const cacheKey = `factory-twin:${isOwner ? 'owner' : 'member'}`;
+  const cached = getCached<FactoryCacheData>(cacheKey);
+
+  const [profile, setProfile] = useState<FactoryProfile | null>(cached?.profile || null);
+  const [savedProfileSnap, setSavedProfileSnap] = useState<string>(cached?.profile ? JSON.stringify(cached.profile) : '');
+  const [savingFactory, setSavingFactory] = useState(false);
+  const [cards, setCards] = useState<SolutionCard[]>(cached?.solution_cards || []);
+  const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null);
+  const [mailboxes, setMailboxes] = useState<MailboxView[]>(cached?.mailboxes || []);
+  const [members, setMembers] = useState<WorkspaceUserView[]>(cached?.members || []);
+  const formRef = useRef<HTMLFormElement>(null);
   const [newMember, setNewMember] = useState({
     username: '',
     display_name: '',
@@ -81,34 +96,69 @@ export function FactoryTwin({ onToast, currentUser }: FactoryTwinProps) {
   });
   const [busyMail, setBusyMail] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
     try {
-      const [fRes, mRes, uRes] = await Promise.all([
-        api<{ profile: FactoryProfile; solution_cards: SolutionCard[] }>('/factory'),
-        api<{ items: MailboxView[] }>('/mailboxes'),
-        isOwner ? api<{ items: WorkspaceUserView[] }>('/users').catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
-      ]);
-      setProfile(fRes.profile);
-      setCards(fRes.solution_cards);
-      setMailboxes(mRes.items);
-      setMembers(uRes.items);
+      const data = await fetchCached<FactoryCacheData>(
+        cacheKey,
+        async () => {
+          const [fRes, mRes, uRes] = await Promise.all([
+            api<{ profile: FactoryProfile; solution_cards: SolutionCard[] }>('/factory'),
+            api<{ items: MailboxView[] }>('/mailboxes'),
+            isOwner ? api<{ items: WorkspaceUserView[] }>('/users').catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
+          ]);
+          return {
+            profile: fRes.profile,
+            solution_cards: fRes.solution_cards,
+            mailboxes: mRes.items,
+            members: uRes.items,
+          };
+        },
+        { force, staleTimeMs: 20_000 },
+      );
+      setProfile(data.profile);
+      setSavedProfileSnap(JSON.stringify(data.profile));
+      setCards(data.solution_cards);
+      setMailboxes(data.mailboxes);
+      setMembers(data.members);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '加载工厂档案失败', true);
     }
-  }, [isOwner, onToast]);
+  }, [cacheKey, isOwner, onToast]);
 
   useEffect(() => {
-    load();
+    void load(false);
   }, [load]);
+
+  const isDirty = useMemo(
+    () => Boolean(profile && savedProfileSnap && JSON.stringify(profile) !== savedProfileSnap),
+    [profile, savedProfileSnap],
+  );
+
+  // Cmd/Ctrl + S quick save when dirty
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (isDirty && !savingFactory) formRef.current?.requestSubmit();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isDirty, savingFactory]);
 
   async function handleSaveFactory(e: FormEvent) {
     e.preventDefault();
     if (!profile) return;
+    setSavingFactory(true);
     try {
       await api('/factory', { method: 'PUT', body: JSON.stringify(profile) });
+      setSavedProfileSnap(JSON.stringify(profile));
+      invalidateCache('factory-twin');
       onToast('工厂基础档案与合规证书已更新');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存失败', true);
+    } finally {
+      setSavingFactory(false);
     }
   }
 
@@ -124,7 +174,8 @@ export function FactoryTwin({ onToast, currentUser }: FactoryTwinProps) {
         lead_time_days: '25-30 days',
         target_categories: ['LAUNDRY_PODS'],
       });
-      await load();
+      invalidateCache('factory-twin');
+      await load(true);
       onToast('已新增痛点对治方案卡');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '创建方案卡失败', true);
@@ -134,7 +185,9 @@ export function FactoryTwin({ onToast, currentUser }: FactoryTwinProps) {
   async function handleDeleteCard(id: string) {
     try {
       await api(`/solution-cards/${id}`, { method: 'DELETE' });
-      await load();
+      setConfirmDeleteCardId(null);
+      invalidateCache('factory-twin');
+      await load(true);
       onToast('已删除方案卡');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '删除失败', true);
@@ -149,7 +202,8 @@ export function FactoryTwin({ onToast, currentUser }: FactoryTwinProps) {
         method: 'POST',
         body: JSON.stringify({ ...mbForm, smtp_secure: true, imap_secure: true }),
       });
-      await load();
+      invalidateCache('factory-twin');
+      await load(true);
       if (res.status === 'VERIFIED') onToast('企业邮箱 SMTP 验证通过，可在客户档案直接一键发送');
       else onToast(`邮箱已保存但连接校验异常: ${res.error || res.status}`, true);
     } catch (err) {
@@ -244,8 +298,29 @@ export function FactoryTwin({ onToast, currentUser }: FactoryTwinProps) {
   if (!profile) {
     return (
       <div className="page-view">
-        <div className="page-inner">
-          <div className="empty-state" style={{ padding: '80px 0' }}>正在读取工厂数字化档案…</div>
+        <div className="page-inner" aria-busy="true" aria-label="正在加载工厂档案">
+          <div className="page-head">
+            <div>
+              <h1>工厂档案</h1>
+              <div className="page-sub">产能、认证与痛点对治方案是开发信的底气来源</div>
+            </div>
+          </div>
+          <div className="fac-grid">
+            <div className="fac-left">
+              <div className="sk" style={{ width: '70%', height: 42, borderRadius: 8 }} />
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 14 }}>
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="sk" style={{ height: 56, borderRadius: 7 }} />
+                ))}
+              </div>
+              <div className="sk" style={{ height: 110, borderRadius: 8 }} />
+              <div className="sk" style={{ height: 140, borderRadius: 8 }} />
+            </div>
+            <div className="fac-side">
+              <div className="sk" style={{ height: 220, borderRadius: 10 }} />
+              <div className="sk" style={{ height: 220, borderRadius: 10 }} />
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -260,15 +335,21 @@ export function FactoryTwin({ onToast, currentUser }: FactoryTwinProps) {
             <div className="page-sub">产能、认证与痛点对治方案是开发信的底气来源</div>
           </div>
           <div className="page-actions">
-            <button type="submit" form="factory-form" className="btn-ink btn-sm">
-              保存工厂档案
+            {isDirty && <span className="tag tag-ochre">有未保存修改</span>}
+            <button
+              type="submit"
+              form="factory-form"
+              disabled={savingFactory}
+              className={`${isDirty ? 'btn-send' : 'btn-ink'} btn-sm`}
+            >
+              {savingFactory ? '保存中…' : isDirty ? '保存修改 · ⌘S' : '保存工厂档案'}
             </button>
           </div>
         </div>
 
         <div className="fac-grid">
           <div className="fac-left">
-            <form id="factory-form" onSubmit={handleSaveFactory} className="fac-left" style={{ gap: 18 }}>
+            <form ref={formRef} id="factory-form" onSubmit={handleSaveFactory} className="fac-left" style={{ gap: 18 }}>
               <section>
                 <input
                   className={`fac-name-input${profile.factory_name.length > 22 ? ' is-long' : ''}`}
@@ -406,15 +487,34 @@ export function FactoryTwin({ onToast, currentUser }: FactoryTwinProps) {
                           ))}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteCard(card.id)}
-                        className="trash-btn"
-                        title="删除方案卡"
-                        aria-label={`删除方案卡 ${card.title}`}
-                      >
-                        <Trash size={14} />
-                      </button>
+                      {confirmDeleteCardId === card.id ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flex: '0 0 auto' }}>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCard(card.id)}
+                            className="btn-send btn-xs"
+                          >
+                            确认删除
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteCardId(null)}
+                            className="btn-outline btn-xs"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCardId(card.id)}
+                          className="trash-btn"
+                          title="删除方案卡"
+                          aria-label={`删除方案卡 ${card.title}`}
+                        >
+                          <Trash size={14} />
+                        </button>
+                      )}
                     </div>
                   ))
                 )}
@@ -787,3 +887,4 @@ export function FactoryTwin({ onToast, currentUser }: FactoryTwinProps) {
     </div>
   );
 }
+export default FactoryTwin;
