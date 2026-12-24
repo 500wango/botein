@@ -7,6 +7,7 @@ import type pg from 'pg';
 import { CATEGORY_LABELS, getConfig, sealSecret, SUPPORTED_CATEGORIES } from '../config.ts';
 import { getAisaAccountStatus, getAisaApiKey } from '../lib/aisa-gateway.ts';
 import { getBrowserRuntimeStatus } from '../lib/browser-fetch.ts';
+import { getKeenableStatus } from '../lib/keenable.ts';
 import { getAllCountryMarkets, getMarketsByCodes } from '../lib/country-markets.ts';
 import { huntPeerFactoryBuyers, ingestCustomsRows, parseCustomsSpreadsheet } from '../connectors/customs-bol.ts';
 import {
@@ -240,7 +241,12 @@ export async function handleApiRequest(
   try {
     if (route === '/health' && method === 'GET') {
       await pool.query('SELECT 1');
-      json(res, 200, { ok: true, version: '2.0.0', browser_renderer: getBrowserRuntimeStatus() });
+      json(res, 200, {
+        ok: true,
+        version: '2.0.0',
+        browser_renderer: getBrowserRuntimeStatus(),
+        search_engine: getKeenableStatus(),
+      });
       return true;
     }
 

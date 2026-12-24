@@ -135,12 +135,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Trim accidental CR/LF pasted into GitHub Secrets (preserve any intentional characters inside password)
-          SSH_HOST="$(printf '%s' "${SSH_HOST}" | tr -d '\r\n' | xargs)"
-          SSH_USER="$(printf '%s' "${SSH_USER}" | tr -d '\r\n' | xargs)"
-          PORT="$(printf '%s' "${SSH_PORT:-22}" | tr -d '\r\n' | xargs)"
+          # Trim only accidental trailing CR/LF (pure bash — never alters special characters inside password)
+          SSH_HOST="${SSH_HOST//$'\r'/}"
+          SSH_HOST="${SSH_HOST//$'\n'/}"
+          SSH_USER="${SSH_USER//$'\r'/}"
+          SSH_USER="${SSH_USER//$'\n'/}"
+          PORT="${SSH_PORT:-22}"
+          PORT="${PORT//$'\r'/}"
+          PORT="${PORT//$'\n'/}"
           PORT="${PORT:-22}"
-          export SSHPASS="$(printf '%s' "${SSHPASS:-}" | sed -e 's/\r$//' | awk 'NR==1{printf "%s",$0}')"
+          SSHPASS="${SSHPASS:-}"
+          SSHPASS="${SSHPASS%$'\n'}"
+          SSHPASS="${SSHPASS%$'\r'}"
+          export SSHPASS
           START_TS="$(date +%s)"
 
           # Short-lived Basic Auth header for private/public repo fetch (never written to remote .git/config)
@@ -176,12 +183,18 @@ jobs:
               "${SSH_USER}@${SSH_HOST}" \
               "${REMOTE_CMD}"
           else
-            stream_script | sshpass -e ssh \
+            if ! stream_script | sshpass -e ssh \
               "${SSH_COMMON_OPTS[@]}" \
               -o PubkeyAuthentication=no \
               -o PreferredAuthentications=password,keyboard-interactive \
               "${SSH_USER}@${SSH_HOST}" \
-              "${REMOTE_CMD}"
+              "${REMOTE_CMD}"; then
+              rc=$?
+              echo "::error::SSH password authentication failed (exit code ${rc}). Probing server-supported auth methods:"
+              ssh "${SSH_COMMON_OPTS[@]}" -o PreferredAuthentications=none "${SSH_USER}@${SSH_HOST}" 2>&1 || true
+              echo "::notice::If server prints 'publickey' only, or if SSH_USER=root with 'PermitRootLogin prohibit-password', add SSH_PRIVATE_KEY to GitHub Secrets or enable PermitRootLogin yes / PasswordAuthentication yes in /etc/ssh/sshd_config."
+              exit "${rc}"
+            fi
           fi
 
           DURATION="$(( $(date +%s) - START_TS ))"

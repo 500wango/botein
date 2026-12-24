@@ -6,6 +6,7 @@ import https from 'node:https';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { getConfig } from '../config.ts';
 import { Semaphore, TtlLruCache, withTimeout } from './concurrency.ts';
+import { searchKeenable } from './keenable.ts';
 
 // Reusable keep-alive agents eliminate redundant TCP + TLS handshakes when probing multiple paths on the same brand
 const HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 48, keepAliveMsecs: 15_000 });
@@ -253,6 +254,7 @@ export interface SearxngHit {
 
 export interface SearchProviderRuntimeConfig {
   aisaSearchFn?: (query: string, limit: number) => Promise<SearxngHit[]>;
+  keenableApiKey?: string;
 }
 
 const searchRuntimeAls = new AsyncLocalStorage<SearchProviderRuntimeConfig>();
@@ -277,6 +279,7 @@ const SEARCH_CACHE_TTL_MS = 15 * 60_000;
 const searxngCache = new Map<string, { ts: number; hits: SearxngHit[] }>();
 let searxngQueue: Promise<unknown> = Promise.resolve();
 let lastSearxngCallAt = 0;
+let searxngUnreachableUntil = 0;
 const SEARXNG_PACE_MS = 1100;
 
 function setSearchCache(key: string, hits: SearxngHit[]): void {
@@ -355,7 +358,11 @@ export async function searchSearxng(query: string, limit = 15): Promise<SearxngH
   };
 
   const tryLocalSearxng = (): Promise<SearxngHit[]> => {
+    if (Date.now() < searxngUnreachableUntil) {
+      return Promise.resolve([]);
+    }
     const queued = searxngQueue.then(async () => {
+      if (Date.now() < searxngUnreachableUntil) return [];
       try {
         let out = await fetchLocalSearxngOnce('');
         if (out.hits.length === 0) {
@@ -366,6 +373,8 @@ export async function searchSearxng(query: string, limit = 15): Promise<SearxngH
         }
         return out.hits;
       } catch {
+        // Back off 2 minutes when self-hosted SearXNG container is offline/unreachable
+        searxngUnreachableUntil = Date.now() + 2 * 60_000;
         return [];
       }
     }, () => [] as SearxngHit[]);
@@ -375,10 +384,26 @@ export async function searchSearxng(query: string, limit = 15): Promise<SearxngH
 
   const runTask = async (): Promise<SearxngHit[]> => {
     const runtime = getActiveSearchRuntime();
+    const cfg = getConfig();
+    const effectiveKeenableKey = (runtime.keenableApiKey || cfg.keenableApiKey || '').trim();
     const highPrecision = isHighPrecisionSearchQuery(query);
+    const isLinkedinQuery = /\bsite:[^\s]*linkedin\.com\b/i.test(query);
 
     if (highPrecision) {
-      // High-precision path: AIsa Google SERP runs on its own concurrent lane (never blocked by SearXNG queue!)
+      // High-precision path:
+      // 1) Try free Keenable first when authenticated key is set (or for non-LinkedIn public queries)
+      let keenableHits: SearxngHit[] = [];
+      if (effectiveKeenableKey || !isLinkedinQuery) {
+        const kRes = await searchKeenable(query, limit, { apiKey: effectiveKeenableKey });
+        keenableHits = kRes.hits;
+        const minAccept = isLinkedinQuery ? Math.min(2, limit) : Math.min(2, limit);
+        if (keenableHits.length >= minAccept) {
+          setSearchCache(cacheKey, keenableHits);
+          return keenableHits;
+        }
+      }
+
+      // 2) Escalate to paid AIsa Google SERP on low recall so LinkedIn / ImportYeti / Trademarkia precision never drops
       if (runtime.aisaSearchFn) {
         const aisaHits = await aisaSearchSem
           .run(() => runtime.aisaSearchFn!(query, limit))
@@ -388,17 +413,34 @@ export async function searchSearxng(query: string, limit = 15): Promise<SearxngH
           return aisaHits;
         }
       }
+
+      if (keenableHits.length > 0) {
+        setSearchCache(cacheKey, keenableHits);
+        return keenableHits;
+      }
+
       const localHits = await tryLocalSearxng();
       setSearchCache(cacheKey, localHits);
       return localHits;
     }
 
-    // Broad discovery path: free local SearXNG first, escalate to AIsa if < 3 hits so recall never drops
-    const localHits = await tryLocalSearxng();
-    if (localHits.length >= Math.min(3, limit)) {
-      setSearchCache(cacheKey, localHits);
-      return localHits;
+    // Broad discovery path:
+    // 1) Free Keenable primary (100k/mo with API key, 10 RPS, <250ms; or keyless public tier)
+    const kRes = await searchKeenable(query, limit, { apiKey: effectiveKeenableKey });
+    if (kRes.hits.length >= Math.min(3, limit)) {
+      setSearchCache(cacheKey, kRes.hits);
+      return kRes.hits;
     }
+
+    // 2) Local SearXNG secondary fallback (skipped immediately if container is offline)
+    const localHits = await tryLocalSearxng();
+    const freeBest = localHits.length > kRes.hits.length ? localHits : kRes.hits;
+    if (freeBest.length >= Math.min(3, limit)) {
+      setSearchCache(cacheKey, freeBest);
+      return freeBest;
+    }
+
+    // 3) Paid AIsa Google SERP escalation only if both free engines yielded < 3 hits
     if (runtime.aisaSearchFn) {
       const aisaHits = await aisaSearchSem
         .run(() => runtime.aisaSearchFn!(query, limit))
@@ -408,8 +450,9 @@ export async function searchSearxng(query: string, limit = 15): Promise<SearxngH
         return aisaHits;
       }
     }
-    setSearchCache(cacheKey, localHits);
-    return localHits;
+
+    setSearchCache(cacheKey, freeBest);
+    return freeBest;
   };
 
   const p = runTask().finally(() => {

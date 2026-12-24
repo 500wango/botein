@@ -74,6 +74,7 @@ import {
   parseBounceBanVerdict,
 } from '../server/connectors/people-waterfall.ts';
 import { extractHtmlMetadata, isHighPrecisionSearchQuery } from '../server/lib/ssrf.ts';
+import { parseKeenableSearchResponse, shouldSkipKeylessKeenableQuery } from '../server/lib/keenable.ts';
 import { evaluateWebsiteContentMatch } from '../server/lib/entity-resolver.ts';
 import {
   extractOffsiteEmailsAndNames,
@@ -2446,4 +2447,22 @@ test('24. World-class engine precision, deliverability safety, multi-script norm
   });
   assert.deepEqual(results, [10, 20, 30, 40, 50, 60]);
   assert.ok(maxActive <= 2, `Concurrency exceeded limit: ${maxActive}`);
+
+  // 12. Keenable search response parser & keyless LinkedIn domain guard
+  const kHits = parseKeenableSearchResponse(
+    {
+      results: [
+        { title: 'Dropps Official', url: 'https://dropps.com', snippet: '## Why Dropps\nPlant-based\npods' },
+        { title: 'Duplicate', url: 'https://DROPPS.COM', snippet: 'dup' },
+        { title: 'Invalid URL', url: 'ftp://bad.example.com', snippet: 'skip' },
+        { title: 'Reddit Review', url: 'https://reddit.com/r/laundry/123', snippet: 'Pod left sticky residue' },
+      ],
+    },
+    5,
+  );
+  assert.equal(kHits.length, 2);
+  assert.equal(kHits[0].url, 'https://dropps.com');
+  assert.equal(kHits[0].content, 'Why Dropps Plant-based pods');
+  assert.equal(shouldSkipKeylessKeenableQuery('site:linkedin.com/in "Dropps" Founder'), true);
+  assert.equal(shouldSkipKeylessKeenableQuery('site:reddit.com/r/laundry "Dropps"'), false);
 });

@@ -6,6 +6,9 @@ export interface AppConfig {
   databaseUrl: string;
   secretKey: Buffer;
   searchBaseUrl: string;
+  keenableApiKey: string;
+  keenableBaseUrl: string;
+  keenableEnabled: boolean;
   aisaApiKey: string;
   aisaBaseUrl: string;
   dataForSeoLogin: string;
@@ -67,6 +70,9 @@ export function getConfig(): AppConfig {
     databaseUrl: process.env.DATABASE_URL || 'postgres://botein:botein_dev_password@127.0.0.1:5439/botein',
     secretKey: deriveSecretKey(process.env.BOTEIN_SECRET_KEY || process.env.KMS_MASTER_KEY),
     searchBaseUrl: (process.env.SEARCH_BASE_URL || 'http://127.0.0.1:8888').replace(/\/+$/, ''),
+    keenableApiKey: (process.env.KEENABLE_API_KEY || '').trim(),
+    keenableBaseUrl: (process.env.KEENABLE_BASE_URL || 'https://api.keenable.ai').trim().replace(/\/+$/, ''),
+    keenableEnabled: String(process.env.KEENABLE_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
     aisaApiKey: (process.env.AISA_API_KEY || '').trim(),
     aisaBaseUrl: (process.env.AISA_BASE_URL || 'https://api.aisa.one/apis/v1/dataforseo').trim().replace(/\/+$/, ''),
     dataForSeoLogin: (process.env.DATAFORSEO_LOGIN || '').trim(),
