@@ -183,18 +183,12 @@ jobs:
               "${SSH_USER}@${SSH_HOST}" \
               "${REMOTE_CMD}"
           else
-            if ! stream_script | sshpass -e ssh \
+            stream_script | sshpass -e ssh \
               "${SSH_COMMON_OPTS[@]}" \
               -o PubkeyAuthentication=no \
               -o PreferredAuthentications=password,keyboard-interactive \
               "${SSH_USER}@${SSH_HOST}" \
-              "${REMOTE_CMD}"; then
-              rc=$?
-              echo "::error::SSH password authentication failed (exit code ${rc}). Probing server-supported auth methods:"
-              ssh "${SSH_COMMON_OPTS[@]}" -o PreferredAuthentications=none "${SSH_USER}@${SSH_HOST}" 2>&1 || true
-              echo "::notice::If server prints 'publickey' only, or if SSH_USER=root with 'PermitRootLogin prohibit-password', add SSH_PRIVATE_KEY to GitHub Secrets or enable PermitRootLogin yes / PasswordAuthentication yes in /etc/ssh/sshd_config."
-              exit "${rc}"
-            fi
+              "${REMOTE_CMD}"
           fi
 
           DURATION="$(( $(date +%s) - START_TS ))"
