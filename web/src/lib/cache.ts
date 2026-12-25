@@ -56,7 +56,7 @@ export function fetchCached<T>(
 
   const p = fetcher()
     .then((data) => {
-      setCached(key, data);
+      if (inflight.get(key) === p) setCached(key, data);
       return data;
     })
     .finally(() => {
@@ -77,11 +77,9 @@ export function prefetchCached<T>(
 }
 
 export function invalidateCache(prefix?: string): void {
-  if (!prefix) {
-    store.clear();
-    return;
-  }
-  for (const key of store.keys()) {
-    if (key.startsWith(prefix)) store.delete(key);
+  for (const cache of [store, inflight]) {
+    for (const key of cache.keys()) {
+      if (!prefix || key.startsWith(prefix)) cache.delete(key);
+    }
   }
 }

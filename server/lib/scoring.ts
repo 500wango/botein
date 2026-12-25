@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import { TtlLruCache } from './concurrency.ts';
+import { Semaphore, TtlLruCache } from './concurrency.ts';
 import type { IcpSegment } from './entity-gate.ts';
 
 const wsScoringMetaCache = new TtlLruCache<
@@ -44,17 +44,17 @@ export interface OpportunityScoreResult {
   factors: ScoreFactor[];
 }
 
-const ENGAGED_STATUSES = new Set([
-  'SENT', 'FOLLOW_UP_DUE', 'REPLIED', 'MEETING', 'SAMPLE', 'QUOTATION', 'WON', 'LOST',
-]);
-
 export async function recalculateBrandOpportunity(
   pool: Pick<pg.Pool, 'query'>,
   workspaceId: string,
   brandId: string,
 ): Promise<OpportunityScoreResult | null> {
+  // A merge runs on a single transaction client. Only the pool can run reads concurrently.
+  const serial = 'release' in pool ? new Semaphore(1) : null;
+  const read = <T extends pg.QueryResultRow>(sql: string, args: string[]) =>
+    serial ? serial.run(() => pool.query<T>(sql, args)) : pool.query<T>(sql, args);
   const [brandRes, skusRes, sigRes, shipRes, contactRes, rankingsRes, cachedWsMeta] = await Promise.all([
-    pool.query<{
+    read<{
       id: string;
       canonical_name: string;
       icp_segment: IcpSegment;
@@ -77,7 +77,7 @@ export async function recalculateBrandOpportunity(
        FROM brands WHERE id = $1 AND workspace_id = $2`,
       [brandId, workspaceId],
     ),
-    pool.query<{
+    read<{
       id: string;
       channel: string;
       category: string;
@@ -93,7 +93,7 @@ export async function recalculateBrandOpportunity(
        FROM brand_skus WHERE workspace_id = $1 AND brand_id = $2 ORDER BY observed_at DESC`,
       [workspaceId, brandId],
     ),
-    pool.query<{
+    read<{
       id: string;
       signal_type: string;
       trust_tier: string;
@@ -107,7 +107,7 @@ export async function recalculateBrandOpportunity(
        ORDER BY severity_score DESC, observed_at DESC`,
       [workspaceId, brandId],
     ),
-    pool.query<{
+    read<{
       id: string;
       shipper_type: string;
       shipper_raw: string;
@@ -119,7 +119,7 @@ export async function recalculateBrandOpportunity(
        ORDER BY arrival_date DESC NULLS LAST`,
       [workspaceId, brandId],
     ),
-    pool.query<{
+    read<{
       id: string;
       full_name: string;
       deliverability: string;
@@ -137,7 +137,7 @@ export async function recalculateBrandOpportunity(
        WHERE workspace_id = $1 AND brand_id = $2 AND COALESCE(rejected_by_user, FALSE) = FALSE`,
       [workspaceId, brandId],
     ),
-    pool.query<{
+    read<{
       country_code: string;
       raw_rank: number;
       challenger_rank: number;
@@ -154,9 +154,9 @@ export async function recalculateBrandOpportunity(
       const hit = wsScoringMetaCache.get(workspaceId);
       if (hit) return hit;
       const [wsRes, fpRes, cardsRes] = await Promise.all([
-        pool.query<{ supported_markets: string[] }>('SELECT supported_markets FROM workspaces WHERE id = $1', [workspaceId]),
-        pool.query<{ prohibited_markets: string[] }>('SELECT prohibited_markets FROM factory_profiles WHERE workspace_id = $1', [workspaceId]).catch(() => ({ rows: [] as Array<{ prohibited_markets: string[] }> })),
-        pool.query<{
+        read<{ supported_markets: string[] }>('SELECT supported_markets FROM workspaces WHERE id = $1', [workspaceId]),
+        read<{ prohibited_markets: string[] }>('SELECT prohibited_markets FROM factory_profiles WHERE workspace_id = $1', [workspaceId]).catch(() => ({ rows: [] as Array<{ prohibited_markets: string[] }> })),
+        read<{
           id: string;
           code: string;
           target_categories: string[];
@@ -534,7 +534,7 @@ export async function recalculateBrandOpportunity(
     factors,
   };
 
-  await upsertOpportunityRow(pool, workspaceId, brandId, result, '');
+  result.targetStatus = await upsertOpportunityRow(pool, workspaceId, brandId, result, '');
   return result;
 }
 
@@ -545,61 +545,8 @@ async function upsertOpportunityRow(
   score: OpportunityScoreResult,
   disqualifyReason: string,
 ) {
-  const existing = await pool.query<{ id: string; status: string }>(
-    'SELECT id, status FROM opportunities WHERE workspace_id = $1 AND brand_id = $2',
-    [workspaceId, brandId],
-  );
-  const curRow = existing.rows[0];
-  const curStatus = curRow?.status;
-  // Preserve engaged sales pipeline stages unless explicitly disqualified
-  const nextStatus =
-    score.targetStatus === 'DISQUALIFIED'
-      ? 'DISQUALIFIED'
-      : curStatus && ENGAGED_STATUSES.has(curStatus)
-        ? curStatus
-        : score.targetStatus;
-
-  const breakdownJson = JSON.stringify({ factors: score.factors, matched_solution_code: score.matchedSolutionCode });
-
-  if (curRow) {
-    await pool.query(
-      `UPDATE opportunities SET
-        primary_category = $2,
-        recommended_categories = $3,
-        matched_solution_card_id = COALESCE($4, matched_solution_card_id),
-        total_score = $5,
-        icp_fit_score = $6,
-        supply_openness_score = $7,
-        timing_signal_score = $8,
-        reachability_score = $9,
-        score_breakdown = $10::jsonb,
-        why_now_summary = $11,
-        status = $12,
-        disqualify_reason = CASE WHEN $13 <> '' THEN $13 ELSE disqualify_reason END,
-        primary_source_attribution = COALESCE(NULLIF(primary_source_attribution,''), $14),
-        updated_at = NOW()
-      WHERE id = $1`,
-      [
-        curRow.id,
-        score.primaryCategory,
-        score.recommendedCategories,
-        score.matchedSolutionCardId,
-        score.totalScore,
-        score.icpFitScore,
-        score.supplyOpennessScore,
-        score.timingSignalScore,
-        score.reachabilityScore,
-        breakdownJson,
-        score.whyNowSummary,
-        nextStatus,
-        disqualifyReason,
-        score.primarySourceAttribution,
-      ],
-    );
-    return;
-  }
-
-  await pool.query(
+  // Decide against the current row under the conflict lock, not a stale pre-update snapshot.
+  const saved = await pool.query<{ status: string }>(
     `INSERT INTO opportunities (
       workspace_id, brand_id, primary_category, recommended_categories,
       matched_solution_card_id, total_score, icp_fit_score, supply_openness_score,
@@ -617,10 +564,15 @@ async function upsertOpportunityRow(
       reachability_score = EXCLUDED.reachability_score,
       score_breakdown = EXCLUDED.score_breakdown,
       why_now_summary = EXCLUDED.why_now_summary,
-      status = $13,
+      status = CASE
+        WHEN EXCLUDED.status = 'DISQUALIFIED' THEN EXCLUDED.status
+        WHEN opportunities.status IN ('DISQUALIFIED','SENT','FOLLOW_UP_DUE','REPLIED','MEETING','SAMPLE','QUOTATION','WON','LOST')
+          THEN opportunities.status
+        ELSE EXCLUDED.status END,
       disqualify_reason = CASE WHEN $14 <> '' THEN $14 ELSE opportunities.disqualify_reason END,
       primary_source_attribution = COALESCE(NULLIF(opportunities.primary_source_attribution,''), EXCLUDED.primary_source_attribution),
-      updated_at = NOW()`,
+      updated_at = NOW()
+    RETURNING status`,
     [
       workspaceId,
       brandId,
@@ -632,11 +584,12 @@ async function upsertOpportunityRow(
       score.supplyOpennessScore,
       score.timingSignalScore,
       score.reachabilityScore,
-      breakdownJson,
+      JSON.stringify({ factors: score.factors, matched_solution_code: score.matchedSolutionCode }),
       score.whyNowSummary,
-      nextStatus,
+      score.targetStatus,
       disqualifyReason,
       score.primarySourceAttribution,
     ],
   );
+  return saved.rows[0].status;
 }

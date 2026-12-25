@@ -695,8 +695,10 @@ export function evaluateCompanyLinkedinSearchHit(input: {
   const titleAndSlug = `${slugSpaced} ${companyTitle}`.trim();
   const fullHaystack = `${titleAndSlug} ${input.content || ''}`;
 
-  const explicitDomainInSnippet = Boolean(
-    cleanDom && fullHaystack.toLowerCase().includes(cleanDom.toLowerCase()),
+  // Match host labels, not substrings of unrelated hosts or URL paths.
+  const hosts = `${companyTitle} ${input.content || ''}`.toLowerCase().matchAll(/([\w-]+(?:\.[\w-]+)+)(?:[/?#][^\s]*)?/g);
+  const explicitDomainInSnippet = !!cleanDom && Array.from(hosts).some(
+    ([, host]) => host === cleanDom || host.endsWith(`.${cleanDom}`),
   );
 
   // Reject known off-industry homonym slugs unless snippet explicitly cites our verified domain

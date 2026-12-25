@@ -489,6 +489,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
       const res = await api<{
         totalRows: number;
         insertedShipments: number;
+        existingShipments: number;
         matchedBrands: number;
         createdBrands: number;
         excludedGiants: number;
@@ -504,7 +505,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
       await load();
       onDataUpdated();
       onToast(
-        `提单导入完成：解析 ${res.totalRows} 票，匹配品牌 ${res.matchedBrands}，新增买家 ${res.createdBrands}（剔除巨头 ${res.excludedGiants}）`,
+        `提单导入完成：解析 ${res.totalRows} 行，新增 ${res.insertedShipments} 票，已有 ${res.existingShipments} 票，匹配品牌 ${res.matchedBrands}，新增买家 ${res.createdBrands}（剔除巨头 ${res.excludedGiants}）`,
       );
     } catch (err) {
       onToast(err instanceof Error ? err.message : '提单解析失败', true);

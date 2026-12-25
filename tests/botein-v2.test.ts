@@ -1181,6 +1181,14 @@ test('3. PostgreSQL 16 v2 Pipeline: pg_trgm entity resolution, 4D scoring, Solut
     const bolRes = await ingestCustomsRows(pool, wsId, parsedRows, { resolveDomains: false });
     assert.equal(bolRes.matchedBrands, 1, 'pg_trgm should match CleanWave Home LLC -> CleanWave Home');
     assert.equal(bolRes.excludedGiants, 1, 'Tide Procter & Gamble should be excluded at BOL ingestion');
+    const replay = await ingestCustomsRows(pool, wsId, [parsedRows[0], parsedRows[0]], { resolveDomains: false });
+    assert.equal(replay.insertedShipments, 0);
+    assert.equal(replay.existingShipments, 2);
+    const bol = (await pool.query(
+      "SELECT sample_size, headline FROM commercial_signals WHERE brand_id = $1 AND signal_type = 'TRADING_CO_IMPORTER'", [brand.id],
+    )).rows[0];
+    assert.equal(bol.sample_size, 1);
+    assert.match(bol.headline, /1 票 \/ 3\.0 TEU/);
 
     // Step D: Contacts (one CS_BLOCKED support@, one DELIVERABLE VP Operations)
     await upsertContact(pool, wsId, brand.id, {
@@ -2472,6 +2480,10 @@ test('24. World-class engine precision, deliverability safety, multi-script norm
 });
 
 test('LinkedIn company & person homonym guards reject Proofed editing/bakery and off-industry collisions', () => {
+  assert.equal(evaluateCompanyLinkedinSearchHit({
+    brandName: 'Blueland', domain: 'blueland.com', url: 'https://www.linkedin.com/company/blueland-software',
+    title: 'Blueland Software | LinkedIn', content: 'Software engineering at www.myblueland.com',
+  }).accepted, false);
   // 1. Search hit gate: Proofed! laundry brand must NEVER bind to Proofed editing company
   assert.equal(
     evaluateCompanyLinkedinSearchHit({

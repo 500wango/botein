@@ -17,9 +17,9 @@ import {
   verifyOpportunityContacts,
 } from '../connectors/people-waterfall.ts';
 import { withTransaction } from '../db/pool.ts';
-import { normalizeDomain, upsertContact } from '../lib/entity-gate.ts';
+import { clearWorkspaceExclusionsCache, normalizeDomain, upsertContact } from '../lib/entity-gate.ts';
 import { generateOpportunityPitch } from '../lib/pitch.ts';
-import { recalculateBrandOpportunity } from '../lib/scoring.ts';
+import { clearScoringMetaCache, recalculateBrandOpportunity } from '../lib/scoring.ts';
 import { MailError, approveAndDispatchMessage, pollImapRepliesAndBounces, saveAndVerifyMailbox } from '../services/mail.ts';
 import { buildOpportunitiesFilter, exportWorkspaceOpportunities } from '../services/export.ts';
 import {
@@ -866,6 +866,7 @@ export async function handleApiRequest(
       await withTransaction(pool, async db => {
         const changed = await db.query(
           `UPDATE opportunities SET status = $3, updated_at = NOW(),
+             disqualify_reason = CASE WHEN status = 'DISQUALIFIED' THEN '' ELSE disqualify_reason END,
              next_followup_at = CASE WHEN $3 = 'REPLIED' THEN NULL ELSE next_followup_at END
            WHERE id = $1 AND workspace_id = $2`, [oppStageMatch[1], wsId, body.status],
         );
@@ -927,6 +928,7 @@ export async function handleApiRequest(
              WHERE id = $1`,
             [wsId, pattern],
           );
+          clearWorkspaceExclusionsCache(wsId);
         }
       }
 
@@ -1361,6 +1363,7 @@ export async function handleApiRequest(
 
       await pool.query('UPDATE workspaces SET supported_markets = $2, updated_at = NOW() WHERE id = $1', [wsId, validMarkets]);
       await pool.query('UPDATE factory_profiles SET supported_markets = $2, updated_at = NOW() WHERE workspace_id = $1', [wsId, validMarkets]);
+      clearScoringMetaCache(wsId);
       await pool.query(
         `UPDATE source_connectors
          SET config = jsonb_set(COALESCE(config, '{}'::jsonb), '{target_countries}', $2::jsonb), updated_at = NOW()
@@ -1581,6 +1584,7 @@ export async function handleApiRequest(
           await pool.query('UPDATE workspaces SET supported_markets = $2, updated_at = NOW() WHERE id = $1', [wsId, validMarkets]);
         }
       }
+      clearScoringMetaCache(wsId);
       json(res, 200, { ok: true });
       return true;
     }
@@ -1618,6 +1622,7 @@ export async function handleApiRequest(
           body.lead_time_days || '25-30 days',
         ],
       );
+      clearScoringMetaCache(wsId);
       json(res, 201, ins.rows[0]);
       return true;
     }
@@ -1626,6 +1631,7 @@ export async function handleApiRequest(
     if (cardDelMatch && method === 'DELETE') {
       assertOwnerRole(actor);
       await pool.query('DELETE FROM factory_solution_cards WHERE id = $1 AND workspace_id = $2', [cardDelMatch[1], wsId]);
+      clearScoringMetaCache(wsId);
       json(res, 200, { ok: true });
       return true;
     }

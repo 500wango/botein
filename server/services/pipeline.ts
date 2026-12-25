@@ -180,21 +180,23 @@ export async function auditAndPersistBrandWebsiteAndFactory(
   });
 
   // Ensure a newly resolved verified domain doesn't collide with another brand row in this workspace
-  let finalDomain: string | null = audit.domain || null;
-  let finalWebsite = audit.website || '';
-  if (finalDomain) {
+  if (audit.domain) {
     const conflict = await pool.query<{ id: string }>(
       'SELECT id FROM brands WHERE workspace_id = $1 AND normalized_domain = $2 AND id <> $3 LIMIT 1',
-      [workspaceId, finalDomain, brand.id],
+      [workspaceId, audit.domain, brand.id],
     );
     if (conflict.rows.length > 0) {
-      finalDomain = brand.normalized_domain && brand.normalized_domain === finalDomain ? finalDomain : null;
-      if (!finalDomain) finalWebsite = '';
+      audit.domain = '';
+      audit.website = '';
+      audit.linkedinUrl = '';
+      audit.websiteVerified = false;
+      audit.websiteChanged = Boolean(brand.normalized_domain);
+      audit.websiteReason = 'DOMAIN_CONFLICT';
     }
   }
 
   const auditMetadata: Record<string, unknown> = {
-    website_verified: Boolean(finalDomain && audit.websiteVerified),
+    website_verified: audit.websiteVerified,
     website_verification_reason: audit.websiteReason,
     factory_audit_status: audit.factoryStatus,
     factory_audit_method: audit.factoryAuditMethod,
@@ -209,8 +211,8 @@ export async function auditAndPersistBrandWebsiteAndFactory(
          icp_segment = $2,
          parent_company = CASE WHEN $3 <> '' THEN $3 ELSE parent_company END,
          exclusion_reason = $4,
-         normalized_domain = CASE WHEN $5::text IS NOT NULL THEN $5 ELSE normalized_domain END,
-         website = CASE WHEN $6 <> '' THEN $6 ELSE website END,
+         normalized_domain = $5,
+         website = $6,
          metadata = COALESCE(metadata, '{}'::jsonb) || $7::jsonb,
          updated_at = NOW()
        WHERE id = $1`,
@@ -219,8 +221,8 @@ export async function auditAndPersistBrandWebsiteAndFactory(
         audit.factoryStatus,
         audit.giantParent || '',
         audit.factoryEvidence,
-        finalDomain,
-        finalWebsite,
+        audit.domain || null,
+        audit.website,
         JSON.stringify(auditMetadata),
       ],
     );
@@ -236,7 +238,7 @@ export async function auditAndPersistBrandWebsiteAndFactory(
        metadata = COALESCE(metadata, '{}'::jsonb) || $5::jsonb,
        updated_at = NOW()
      WHERE id = $1`,
-    [brand.id, finalDomain, finalWebsite, audit.linkedinUrl || '', JSON.stringify(auditMetadata)],
+    [brand.id, audit.domain || null, audit.website, audit.linkedinUrl || '', JSON.stringify(auditMetadata)],
   );
 
   return audit;
@@ -309,13 +311,14 @@ export async function finalizeBrandsPipeline(
 
       // Recalculate initial ICP + supply + timing score first so paid contact waterfall & deep browser customs render only fire on worthy leads
       const preScore = await recalculateBrandOpportunity(pool, workspaceId, brand.id);
+      if (!preScore || preScore.targetStatus === 'DISQUALIFIED') return;
       await Promise.all([
-        options.enrichCustoms && preScore && preScore.totalScore >= 60 && isBrowserFetchEnabled()
+        options.enrichCustoms && preScore.totalScore >= 60 && isBrowserFetchEnabled()
           ? probePublicCustomsIndex(pool, workspaceId, brand.id, brand.canonical_name, brand.aliases, {
               deepRender: true,
             }).catch(() => 0)
           : Promise.resolve(0),
-        options.enrichContacts !== false && preScore && preScore.totalScore >= 35
+        options.enrichContacts !== false && preScore.totalScore >= 35
           ? runPeopleWaterfallForBrand(pool, workspaceId, {
               id: brand.id,
               canonicalName: brand.canonical_name,
@@ -563,7 +566,7 @@ export async function deepDiveTarget(
       )
     ).rows[0];
 
-    if (oppRow && !excludedGiant) {
+    if (oppRow && !excludedGiant && oppRow.status !== 'DISQUALIFIED') {
       await generateOpportunityPitch(pool, workspaceId, oppRow.id);
       steps.push('已生成带事实引用胶囊的双通道开发信草稿');
     }

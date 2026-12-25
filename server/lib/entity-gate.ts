@@ -1561,6 +1561,8 @@ export async function upsertSignal(
     trustTier: TrustTier;
     severityScore: number;
     sampleSize?: number;
+    /** Exact rollup from persisted rows, not a high-water mark from one observation. */
+    snapshot?: boolean;
     headline: string;
     summary: string;
     verbatimQuotes?: Array<Record<string, unknown>>;
@@ -1582,8 +1584,9 @@ export async function upsertSignal(
       severity_score, sample_size, headline, summary, verbatim_quotes, source_connector_type, source_url, observed_at
     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,NOW())
     ON CONFLICT (workspace_id, fingerprint) DO UPDATE SET
-      severity_score = GREATEST(commercial_signals.severity_score, EXCLUDED.severity_score),
-      sample_size = GREATEST(commercial_signals.sample_size, EXCLUDED.sample_size),
+      severity_score = CASE WHEN $14 THEN EXCLUDED.severity_score ELSE GREATEST(commercial_signals.severity_score, EXCLUDED.severity_score) END,
+      sample_size = CASE WHEN $14 THEN EXCLUDED.sample_size ELSE GREATEST(commercial_signals.sample_size, EXCLUDED.sample_size) END,
+      source_url = CASE WHEN $14 THEN EXCLUDED.source_url ELSE commercial_signals.source_url END,
       headline = EXCLUDED.headline,
       summary = EXCLUDED.summary,
       verbatim_quotes = CASE
@@ -1595,7 +1598,7 @@ export async function upsertSignal(
     [
       workspaceId, brandId, sig.skuId ?? null, fingerprint, sig.signalType, sig.trustTier,
       sig.severityScore, sig.sampleSize ?? 1, sig.headline.slice(0, 300), sig.summary.slice(0, 2000),
-      JSON.stringify(sig.verbatimQuotes || []), sig.sourceConnectorType, sig.sourceUrl || '',
+      JSON.stringify(sig.verbatimQuotes || []), sig.sourceConnectorType, sig.sourceUrl || '', sig.snapshot ?? false,
     ],
   );
   return res.rows[0].id;

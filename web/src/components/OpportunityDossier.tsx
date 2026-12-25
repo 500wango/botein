@@ -15,7 +15,7 @@ import {
   type BattlecardDetail,
   type OpportunityListItem,
 } from '../api';
-import { fetchCached, getCached, invalidateCache, prefetchCached, setCached } from '../lib/cache';
+import { fetchCached, getCached, invalidateCache, prefetchCached } from '../lib/cache';
 import { ContactsSection } from './dossier/ContactsSection';
 import { EvidenceSection } from './dossier/EvidenceSection';
 import { OutreachComposer } from './dossier/OutreachComposer';
@@ -107,9 +107,10 @@ export function OpportunityDossier({
   const [editingDomain, setEditingDomain] = useState(false);
   const [domainInput, setDomainInput] = useState('');
 
-  const [detail, setDetail] = useState<BattlecardDetail | null>(() =>
+  const [loadedDetail, setDetail] = useState<BattlecardDetail | null>(() =>
     selectedOppId ? getCached<BattlecardDetail>(`opp-detail:${selectedOppId}`) || null : null,
   );
+  const detail = loadedDetail?.opportunity.id === selectedOppId ? loadedDetail : null;
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [isCrumbStuck, setIsCrumbStuck] = useState(false);
 
@@ -233,6 +234,8 @@ export function OpportunityDossier({
 
   const loadDetail = useCallback(
     async (id: string, opts?: { preferredStep?: number; force?: boolean }) => {
+      // A mutation on a previous dossier may finish after the user has moved on.
+      if (id !== selectedOppIdRef.current) return;
       detailAbortRef.current?.abort();
       const controller = new AbortController();
       detailAbortRef.current = controller;
@@ -253,8 +256,7 @@ export function OpportunityDossier({
           () => api<BattlecardDetail>(`/opportunities/${id}`, { signal: controller.signal }),
           { force: opts?.force, staleTimeMs: 15_000 },
         );
-        if (reqSeq !== detailReqSeqRef.current) return;
-        setCached(cacheKey, res);
+        if (reqSeq !== detailReqSeqRef.current || id !== selectedOppIdRef.current) return;
         applyDetailState(res, opts?.preferredStep);
       } catch (err) {
         if ((err as { name?: string })?.name === 'AbortError') return;
@@ -288,7 +290,7 @@ export function OpportunityDossier({
       setDetail(null);
       setLoadingDetail(false);
     }
-  }, [selectedOppId, loadDetail]);
+  }, [selectedOppId, loadDetail, refreshSignal]);
 
   // Prefetch adjacent items (J / K next & prev) for 0ms keyboard triage
   useEffect(() => {
@@ -518,7 +520,7 @@ export function OpportunityDossier({
 
   const handleDispatch = useCallback(
     async (mode: 'SMTP' | 'COPY_MARK_SENT' | 'COPY_ONLY', subject: string, body: string): Promise<boolean> => {
-      if (!detail) return false;
+      if (!detail || detail.opportunity.id !== selectedOppIdRef.current) return false;
       const msg = detail.messages.find((m) => m.channel === channelTab && m.step_number === stepTab);
       if (!msg) return false;
       setBusyAction(mode);
@@ -530,6 +532,11 @@ export function OpportunityDossier({
             onToast('已复制到剪贴板');
             return true;
           }
+        }
+        if (detail.opportunity.id !== selectedOppIdRef.current) return false;
+        if (!detail.contacts.some((contact) => contact.id === selectedContactId)) {
+          onToast('请先选择当前商机的有效联系人', true);
+          return false;
         }
         const res = await api<{ status: string; mode: string }>(`/messages/${msg.id}/dispatch`, {
           method: 'POST',
@@ -740,7 +747,7 @@ export function OpportunityDossier({
   }, []);
 
   const selectedContact = useMemo(
-    () => detail?.contacts.find((c) => c.id === selectedContactId) || detail?.contacts[0] || null,
+    () => detail?.contacts.find((c) => c.id === selectedContactId) || null,
     [detail?.contacts, selectedContactId],
   );
 
@@ -810,7 +817,7 @@ export function OpportunityDossier({
       />
 
       <section ref={dossierPanelRef} className="dossier-panel" aria-live="polite">
-        {loadingDetail && (!detail || detail.opportunity.id !== selectedOppId) ? (
+        {loadingDetail && !detail ? (
           <DossierSkeleton />
         ) : !detail ? (
           <div className="empty-state" style={{ padding: '96px 32px' }}>
@@ -1087,6 +1094,7 @@ export function OpportunityDossier({
                 />
 
                 <OutreachComposer
+                  key={detail.opportunity.id}
                   detail={detail}
                   channelTab={channelTab}
                   stepTab={stepTab}

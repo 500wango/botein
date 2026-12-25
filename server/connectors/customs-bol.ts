@@ -198,12 +198,14 @@ export async function ingestCustomsRows(
 ): Promise<{
   totalRows: number;
   insertedShipments: number;
+  existingShipments: number;
   matchedBrands: number;
   createdBrands: number;
   excludedGiants: number;
   affectedBrandIds: string[];
 }> {
   let insertedShipments = 0;
+  let existingShipments = 0;
   let matchedBrands = 0;
   let createdBrands = 0;
   let excludedGiants = 0;
@@ -302,22 +304,42 @@ export async function ingestCustomsRows(
           workspace_id, brand_id, fingerprint, consignee_raw, consignee_normalized,
           shipper_raw, shipper_type, shipper_country, hs_code, product_desc, teu_count, weight_kg, arrival_date, source_ref
         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-        ON CONFLICT (workspace_id, fingerprint) DO UPDATE SET
-          brand_id = COALESCE(customs_shipments.brand_id, EXCLUDED.brand_id)`,
+        ON CONFLICT (workspace_id, fingerprint) DO NOTHING`,
         [
           workspaceId, brandId, fp, r.consignee, normConsignee,
           r.shipper, shipperType, r.shipperCountry, r.hsCode, r.productDesc,
           r.teu, r.weightKg, r.arrivalDate, r.sourceRef || options.sourceRef || 'UPLOAD',
         ],
       );
-      if (ins.rowCount && ins.rowCount > 0) insertedShipments++;
+      if (ins.rowCount) {
+        insertedShipments++;
+      } else {
+        existingShipments++;
+        // Reattach orphaned records without counting them as new shipments.
+        await pool.query(
+          `UPDATE customs_shipments SET brand_id = $2
+           WHERE workspace_id = $1 AND fingerprint = $3 AND brand_id IS NULL`,
+          [workspaceId, brandId, fp],
+        );
+      }
     }
 
-    // Aggregate customs signals for this brand
-    const tradingRows = group.rows.filter((x) => classifyShipperType(x.shipper) === 'TRADING_CO');
-    const totalTeu = group.rows.reduce((a, b) => a + b.teu, 0);
-    const latestDate = group.rows.map((x) => x.arrivalDate).filter(Boolean).sort().at(-1) || '';
-    const sampleShipper = (tradingRows[0] || group.rows[0]).shipper;
+    // One persisted row supplies the quote; totals cover all distinct shipments in scope.
+    const { rows: [sample] } = await pool.query<{
+      consignee_raw: string; shipper_raw: string; shipper_type: string; hs_code: string;
+      product_desc: string; source_ref: string; tickets: number; teu: string; latest: string | null;
+    }>(
+      `SELECT consignee_raw, shipper_raw, shipper_type, hs_code, product_desc, source_ref,
+              (COUNT(*) OVER ())::int AS tickets, SUM(teu_count) OVER () AS teu,
+              (MAX(arrival_date) OVER ())::text AS latest
+       FROM customs_shipments WHERE workspace_id = $1 AND brand_id = $2
+         AND ($3 = '' OR strpos(lower(shipper_raw), $3) > 0)
+       ORDER BY (shipper_type = 'TRADING_CO') DESC, arrival_date DESC NULLS LAST, id LIMIT 1`,
+      [workspaceId, brandId, peerNeedle],
+    );
+    if (!sample) continue;
+    const trading = sample.shipper_type === 'TRADING_CO';
+    const totals = `${sample.tickets} 票 / ${Number(sample.teu).toFixed(1)} TEU`;
     const allDescs = group.rows.map((x) => x.productDesc).join(' ');
     const isBrandedParallelReseller =
       /\b(tide|ariel|downy|gain|persil|huggies|colgate|dove|clorox|lysol|febreze|finish quantum|cascade|pampers)\b/i.test(allDescs) &&
@@ -334,36 +356,37 @@ export async function ingestCustomsRows(
       );
     }
 
-    const latestSourceRef = group.rows.map((x) => x.sourceRef).find(Boolean) || options.sourceRef || '';
-    const bolUrl = /^https?:\/\//i.test(latestSourceRef) ? latestSourceRef : '';
+    const bolUrl = /^https?:\/\//i.test(sample.source_ref) ? sample.source_ref : '';
     await upsertSignal(pool, workspaceId, brandId, {
-      signalType: tradingRows.length > 0 ? 'TRADING_CO_IMPORTER' : 'OEM_IMPORTER',
+      signalType: trading ? 'TRADING_CO_IMPORTER' : 'OEM_IMPORTER',
       trustTier: 'STRUCTURED_FACT',
-      severityScore: isBrandedParallelReseller ? 8 : tradingRows.length > 0 ? 25 : 22,
-      sampleSize: group.rows.length,
+      severityScore: isBrandedParallelReseller ? 8 : trading ? 25 : 22,
+      sampleSize: sample.tickets,
+      snapshot: true,
       headline: isBrandedParallelReseller
         ? `海关提单命中大牌成品分销记录（含 Tide/Huggies/Ariel 等品牌成品，非自有贴牌优先）`
-        : options.peerFilter
-          ? `同行工厂反查证实正从 ${sampleShipper} 进口（${group.rows.length} 票 / ${totalTeu.toFixed(1)} TEU）`
-          : tradingRows.length > 0
-            ? `海关提单证实正从外贸中间商 (${sampleShipper}) 进口，累计 ${group.rows.length} 票 / ${totalTeu.toFixed(1)} TEU`
-            : `海关提单命中 ${group.rows.length} 票美国进口记录（发货方：${sampleShipper}，${totalTeu.toFixed(1)} TEU）`,
-      summary: `最近到港：${latestDate || '未标明'}；HS 编码：${group.rows[0].hsCode || '3402'}；货物描述：${group.rows[0].productDesc || 'Laundry/Detergent'}。`,
+        : peerNeedle
+          ? `同行工厂反查证实正从 ${sample.shipper_raw} 进口（${totals}）`
+          : trading
+            ? `海关提单证实正从外贸中间商 (${sample.shipper_raw}) 进口，累计 ${totals}`
+            : `海关提单累计 ${totals}（发货方：${sample.shipper_raw}）`,
+      summary: `最近到港：${sample.latest || '未标明'}；样本 HS 编码：${sample.hs_code || '未标明'}；货物描述：${sample.product_desc || '未标明'}。`,
       verbatimQuotes: [
         {
-          quote: `Consignee: ${group.rawName} | Shipper: ${sampleShipper} | HS: ${group.rows[0].hsCode || '3402'} | ${group.rows[0].productDesc.slice(0, 180)}`,
+          quote: `Consignee: ${sample.consignee_raw} | Shipper: ${sample.shipper_raw} | HS: ${sample.hs_code} | ${sample.product_desc.slice(0, 180)}`,
           url: bolUrl,
         },
       ],
       sourceConnectorType: 'CUSTOMS_BOL_ENGINE',
       sourceUrl: bolUrl,
-      dedupKey: `bol:${brandId}`,
+      dedupKey: peerNeedle ? `bol:${brandId}:${peerNeedle}` : `bol:${brandId}`,
     });
   }
 
   return {
     totalRows: rows.length,
     insertedShipments,
+    existingShipments,
     matchedBrands,
     createdBrands,
     excludedGiants,

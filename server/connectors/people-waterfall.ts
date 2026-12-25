@@ -994,18 +994,6 @@ export function normalizeLinkedinProfileUrl(rawUrl: string): { kind: 'COMPANY' |
   return null;
 }
 
-function doesLinkedinHitMatchPerson(hitUrl: string, hitTitle: string, hitContent: string, fullName: string): boolean {
-  const tokens = fullName
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter((t) => t.length >= 2);
-  if (tokens.length === 0) return false;
-  const haystack = `${hitUrl} ${hitTitle} ${hitContent}`.toLowerCase();
-  const matched = tokens.filter((t) => haystack.includes(t));
-  return matched.length >= Math.min(2, tokens.length);
-}
-
 export function extractPersonFromSearchHit(
   hit: { title: string; url: string; content: string },
   searchHint = '',
@@ -1021,7 +1009,7 @@ export function extractPersonFromSearchHit(
   if (rawName.split(/\s+/).length < 2) return null;
 
   const jobTitle = parts.slice(1).join(' · ').trim();
-  const cleanHint = searchHint.trim();
+  const cleanHint = searchHint.trim().replace(/[!.]+$/, '');
   const alnumName = rawName.toLowerCase().replace(/[^a-z0-9]/g, '');
   const alnumHint = cleanHint.toLowerCase().replace(/[^a-z0-9]/g, '');
 
@@ -1039,7 +1027,7 @@ export function extractPersonFromSearchHit(
 
   // Verify the snippet/title actually references the exact brand phrase or domain rather than loose partial words
   if (cleanHint) {
-    const alnumHaystack = `${hit.title} ${hit.content} ${hit.url}`.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const alnumHaystack = fullText.replace(/[^a-z0-9]/g, '');
     const domainStem = (domain || '').replace(/^www\./i, '').split('.')[0]?.toLowerCase().replace(/[^a-z0-9]/g, '') || '';
     const hintTokens = cleanHint
       .toLowerCase()
@@ -1166,11 +1154,9 @@ async function discoverLinkedinProfilesForBrand(
     [workspaceId, brand.id],
   );
 
-  const hintCompact = searchHint.toLowerCase().replace(/[^a-z0-9]/g, '');
-  const domStemCompact = (brand.domain || '').replace(/^www\./i, '').split('.')[0]?.toLowerCase().replace(/[^a-z0-9]/g, '') || '';
-
   for (const exec of execsMissingLi.rows) {
-    if (exec.full_name.trim().split(/\s+/).length < 2) continue;
+    const name = exec.full_name.trim().toLowerCase().split(/\s+/);
+    if (name.length < 2) continue;
     try {
       const revHits = await searchSearxng(`"${searchHint}" "${exec.full_name}" site:linkedin.com/in`, 5);
       for (const hit of revHits) {
@@ -1190,12 +1176,10 @@ async function discoverLinkedinProfilesForBrand(
           }
           continue;
         }
-        if (!doesLinkedinHitMatchPerson(parsedLi.url, hit.title, hit.content, exec.full_name)) continue;
-        const hayCompact = `${hit.title} ${hit.content}`.toLowerCase().replace(/[^a-z0-9]/g, '');
-        const brandReferenced =
-          (hintCompact.length >= 4 && hayCompact.includes(hintCompact)) ||
-          (domStemCompact.length >= 4 && hayCompact.includes(domStemCompact));
-        if (!brandReferenced) continue;
+        const person = extractPersonFromSearchHit(hit, searchHint, brand.domain);
+        if (!person) continue;
+        const found = person.fullName.toLowerCase().split(/\s+/);
+        if (found[0] !== name[0] || found.at(-1) !== name.at(-1)) continue;
 
         const tenureEval = evaluateExecutiveTenureFromHits(exec.full_name, searchHint, brand.domain, [hit]);
         const mappedRole = mapTitleToSeniority(exec.job_title || '');

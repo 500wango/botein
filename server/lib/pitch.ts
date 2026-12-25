@@ -449,7 +449,7 @@ export async function generateOpportunityPitch(
             b.normalized_domain, b.website, b.hq_country, b.icp_segment
      FROM opportunities o
      JOIN brands b ON b.id = o.brand_id AND b.workspace_id = o.workspace_id
-     WHERE o.id = $1 AND o.workspace_id = $2`,
+     WHERE o.id = $1 AND o.workspace_id = $2 AND o.status <> 'DISQUALIFIED'`,
     [opportunityId, workspaceId],
   );
   const opp = oppRes.rows[0];
