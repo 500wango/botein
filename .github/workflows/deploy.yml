@@ -166,10 +166,14 @@ jobs:
 
           # Stream GIT_AUTH_B64 over encrypted SSH stdin so it never appears in remote process args
           stream_script() {
+            # bash -s must parse the entire block before Docker can read from stdin.
+            printf '{\n'
             printf 'export GIT_AUTH_B64=%q\n' "${GIT_AUTH_B64}"
             cat scripts/deploy-remote.sh
+            printf '\n} </dev/null\n'
           }
 
+          deploy_log="${RUNNER_TEMP}/botein-deploy.log"
           if [ "${AUTH_MODE}" = "key" ]; then
             KEY_FILE="$(mktemp)"
             trap 'rm -f "${KEY_FILE}"' EXIT
@@ -181,14 +185,20 @@ jobs:
               -o IdentitiesOnly=yes \
               -o BatchMode=yes \
               "${SSH_USER}@${SSH_HOST}" \
-              "${REMOTE_CMD}"
+              "${REMOTE_CMD}" | tee "${deploy_log}"
           else
             stream_script | sshpass -e ssh \
               "${SSH_COMMON_OPTS[@]}" \
               -o PubkeyAuthentication=no \
               -o PreferredAuthentications=password,keyboard-interactive \
               "${SSH_USER}@${SSH_HOST}" \
-              "${REMOTE_CMD}"
+              "${REMOTE_CMD}" | tee "${deploy_log}"
+          fi
+
+          # A manual rollback may specify an abbreviated SHA.
+          if [[ "$(tail -n 1 "${deploy_log}")" != "BOTEIN_DEPLOY_OK ${TARGET_SHA}"* ]]; then
+            echo '::error::Remote deployment ended without confirming the target commit and health checks.'
+            exit 1
           fi
 
           DURATION="$(( $(date +%s) - START_TS ))"

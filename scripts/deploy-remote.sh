@@ -193,4 +193,6 @@ fi
 # Clean dangling images & trim BuildKit cache to keep disk usage tidy
 docker image prune -f >/dev/null 2>&1 || true
 docker builder prune -f --keep-storage=2GB >/dev/null 2>&1 || true
+deployed_sha="$(git rev-parse HEAD)"
 log "Deployment of ${TARGET_SHORT} completed successfully."
+printf 'BOTEIN_DEPLOY_OK %s\n' "$deployed_sha"
