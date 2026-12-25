@@ -24,6 +24,7 @@ import {
   isAisaInBalanceCooldown,
 } from '../lib/aisa-gateway.ts';
 import { adjudicateLinkedinCandidatesBatch, type LinkedinCandidateInput } from '../lib/precision-judge.ts';
+import { auditStoredCompanyLinkedinUrl, evaluateCompanyLinkedinSearchHit } from '../lib/entity-resolver.ts';
 import { configureSearchRuntime, extractHtmlMetadata, safePublicFetch, searchSearxng, type SearchProviderRuntimeConfig } from '../lib/ssrf.ts';
 import { canSpendBudget, reconcileReservedBudget, recordApiSpend, reserveBudget } from './dataforseo.ts';
 import {
@@ -981,7 +982,7 @@ export function normalizeLinkedinProfileUrl(rawUrl: string): { kind: 'COMPANY' |
   const companyMatch = cleanUrl.match(/^https?:\/\/(?:[a-z]+\.)?linkedin\.com\/company\/([a-z0-9_.-]+)/i);
   if (companyMatch) {
     const slug = companyMatch[1].replace(/\/+$/, '').toLowerCase();
-    if (!slug || /^(share|mycompany|about|jobs|posts)$/i.test(slug)) return null;
+    if (!slug || /^\d+$/.test(slug) || /^(share|mycompany|about|jobs|posts|linkedin|company)$/i.test(slug)) return null;
     return { kind: 'COMPANY', url: `https://www.linkedin.com/company/${slug}` };
   }
   const personMatch = cleanUrl.match(/^https?:\/\/(?:[a-z]+\.)?linkedin\.com\/in\/([a-z0-9_.-]+)/i);
@@ -1052,19 +1053,20 @@ export function extractPersonFromSearchHit(
     const allTokensMatch = alnumHint.length < 6 && hintTokens.length >= 1 && hintTokens.every((t) => alnumHaystack.includes(t));
     if (!exactBrandMatch && !allTokensMatch) return null;
 
-    // Cross-company homonym guard: reject unrelated businesses sharing a brand word (e.g. "Meliora Design", "Renax sports wear", "Love Home Healthcare")
+    // Cross-company homonym guard: reject unrelated businesses sharing a brand word (e.g. "Meliora Design", "Renax sports wear", "Love Home Healthcare", "Proofed Bread Co.", "Zero Proofed", "Proofed Right LLC")
     const escapedHint = cleanHint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const homonymRe = new RegExp(
-      `\\b${escapedHint}\\s+(?:design|partners|medicine|family\\s+medicine|clinic|hospital|medical|healthcare|health\\s+care|home\\s+care|nursing|assisted\\s+living|sports?\\s*wear|apparel|clothing|fashion|realty|real\\s+estate|law|legal|consulting|bank|financial|capital|ventures|audio|records|studios?|software|technologies|analytics|games?|gaming|academy|school|church|automotive|motors|fitness|gym)\\b`,
+      `\\b${escapedHint}\\s+(?:design|partners|medicine|family\\s+medicine|clinic|hospital|medical|healthcare|health\\s+care|home\\s+care|nursing|assisted\\s+living|sports?\\s*wear|apparel|clothing|fashion|realty|real\\s+estate|law|legal|consulting|bank|financial|capital|ventures|audio|records|studios?|software|technologies|technology|analytics|games?|gaming|academy|school|church|automotive|motors|fitness|gym|bread|bakery|baker|right\\s+llc|editing|proofreading|copywriting|editorial|publishing|media|magazine|press|mortgage|engineering|commodities|dispatch|trucking|brewing|brewery|winery|spirits)\\b`,
       'i',
     );
-    if (homonymRe.test(`${jobTitle} ${hit.content}`) && !homonymRe.test(cleanHint)) {
+    const prefixHomonymRe = new RegExp(`\\bzero[-\\s]+${escapedHint}\\b`, 'i');
+    if ((homonymRe.test(`${jobTitle} ${hit.content}`) && !homonymRe.test(cleanHint)) || (prefixHomonymRe.test(`${jobTitle} ${hit.content}`) && !prefixHomonymRe.test(cleanHint))) {
       return null;
     }
 
-    // Reject obviously off-industry profiles regardless of brand word position (home healthcare/nursing, sportswear, automotive)
+    // Reject obviously off-industry profiles regardless of brand word position (home healthcare/nursing, sportswear, automotive, editing/proofreading, bakery)
     if (
-      /\b(home\s*healthcare|home\s*health\s*care|team\s+love\s+home\s+care|cna\b|registered\s+nurse|lpn\b|assisted\s+living|elderly\s+care|hospice|sports\s*wear|sportswear|itw\s+permatex|gasket|sealant|automotive\s+aftermarket|motorsport)\b/i.test(
+      /\b(home\s*healthcare|home\s*health\s*care|team\s+love\s+home\s+care|cna\b|registered\s+nurse|lpn\b|assisted\s+living|elderly\s+care|hospice|sports\s*wear|sportswear|itw\s+permatex|gasket|sealant|automotive\s+aftermarket|motorsport|editing\s+ai|content\s+editing|outsourced\s+content|proofread(?:ing|er)?|copyedit(?:ing|or)?|owner\s+and\s+editor|freelance\s+editor|head\s+baker|bakery|bread\s+co\.?|zero\s+proofed|zero[- ]?proof|proofed\s+right|freddie\s+mac|aera\s+technology)\b/i.test(
         `${jobTitle} ${hit.content}`,
       )
     ) {
@@ -1109,8 +1111,16 @@ async function discoverLinkedinProfilesForBrand(
   const searchHint = deriveBrandSearchHint(brand.canonicalName, brand.domain);
   const hqCountry = (brand.hqCountry || 'US').toUpperCase();
 
-  const saveCompanyLinkedin = async (liUrl: string) => {
+  const saveCompanyLinkedin = async (liUrl: string, fromVerifiedHomepage = false) => {
     if (!liUrl || companyLi) return;
+    if (fromVerifiedHomepage) {
+      const check = auditStoredCompanyLinkedinUrl({
+        brandName: brand.canonicalName,
+        domain: brand.domain,
+        linkedinUrl: liUrl,
+      });
+      if (!check.valid && !check.reason.startsWith('AMBIGUOUS_SINGLE_WORD')) return;
+    }
     companyLi = liUrl;
     await pool.query(
       `UPDATE brands SET linkedin_url = COALESCE(NULLIF(linkedin_url, ''), $2), updated_at = NOW()
@@ -1119,14 +1129,17 @@ async function discoverLinkedinProfilesForBrand(
     );
   };
 
+  const allowDistributorContext = brand.icpSegment === 'B_DISTRIBUTOR';
+
   // A. Free direct homepage footer LinkedIn extraction if brand still lacks company LinkedIn URL
   if (!companyLi && brand.domain) {
     try {
       const home = await safePublicFetch(`https://${brand.domain}`, { timeoutMs: 4500 });
       if (home.status >= 200 && home.status < 400) {
         const meta = extractHtmlMetadata(home.body);
-        if (meta.linkedinCompanyUrls[0]) {
-          await saveCompanyLinkedin(meta.linkedinCompanyUrls[0]);
+        for (const candidateUrl of meta.linkedinCompanyUrls) {
+          await saveCompanyLinkedin(candidateUrl, true);
+          if (companyLi) break;
         }
       }
     } catch {
@@ -1164,7 +1177,17 @@ async function discoverLinkedinProfilesForBrand(
         const parsedLi = normalizeLinkedinProfileUrl(hit.url);
         if (!parsedLi) continue;
         if (parsedLi.kind === 'COMPANY') {
-          await saveCompanyLinkedin(parsedLi.url);
+          const check = evaluateCompanyLinkedinSearchHit({
+            brandName: brand.canonicalName,
+            domain: brand.domain,
+            url: hit.url,
+            title: hit.title,
+            content: hit.content,
+            allowDistributorContext,
+          });
+          if (check.accepted && check.url) {
+            await saveCompanyLinkedin(check.url);
+          }
           continue;
         }
         if (!doesLinkedinHitMatchPerson(parsedLi.url, hit.title, hit.content, exec.full_name)) continue;
@@ -1232,7 +1255,17 @@ async function discoverLinkedinProfilesForBrand(
         const parsedLi = normalizeLinkedinProfileUrl(hit.url);
         if (!parsedLi) continue;
         if (parsedLi.kind === 'COMPANY') {
-          await saveCompanyLinkedin(parsedLi.url);
+          const check = evaluateCompanyLinkedinSearchHit({
+            brandName: brand.canonicalName,
+            domain: brand.domain,
+            url: hit.url,
+            title: hit.title,
+            content: hit.content,
+            allowDistributorContext,
+          });
+          if (check.accepted && check.url) {
+            await saveCompanyLinkedin(check.url);
+          }
           continue;
         }
         if (seenLi.has(parsedLi.url)) continue;
@@ -1308,14 +1341,26 @@ async function discoverLinkedinProfilesForBrand(
     }
   }
 
-  // D. Fallback company LinkedIn lookup when still empty
+  // D. Fallback company LinkedIn lookup when still empty (strictly industry/domain anchored & verified)
   if (!companyLi) {
     try {
-      const compHits = await searchSearxng(`site:linkedin.com/company "${searchHint}"`, 4);
+      const compAnchor = brand.domain
+        ? `("${brand.domain}" OR laundry OR cleaning OR detergent OR household OR fragrance OR soap)`
+        : allowDistributorContext
+          ? `(wholesale OR distributor OR janitorial OR sanitation OR cleaning OR supermarket)`
+          : `(laundry OR cleaning OR detergent OR household OR fragrance OR soap OR homecare)`;
+      const compHits = await searchSearxng(`site:linkedin.com/company "${searchHint}" ${compAnchor}`, 5);
       for (const hit of compHits) {
-        const parsedLi = normalizeLinkedinProfileUrl(hit.url);
-        if (parsedLi?.kind === 'COMPANY') {
-          await saveCompanyLinkedin(parsedLi.url);
+        const check = evaluateCompanyLinkedinSearchHit({
+          brandName: brand.canonicalName,
+          domain: brand.domain,
+          url: hit.url,
+          title: hit.title,
+          content: hit.content,
+          allowDistributorContext,
+        });
+        if (check.accepted && check.url) {
+          await saveCompanyLinkedin(check.url);
           break;
         }
       }

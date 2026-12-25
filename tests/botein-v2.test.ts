@@ -75,7 +75,11 @@ import {
 } from '../server/connectors/people-waterfall.ts';
 import { extractHtmlMetadata, isHighPrecisionSearchQuery } from '../server/lib/ssrf.ts';
 import { parseKeenableSearchResponse, shouldSkipKeylessKeenableQuery } from '../server/lib/keenable.ts';
-import { evaluateWebsiteContentMatch } from '../server/lib/entity-resolver.ts';
+import {
+  auditStoredCompanyLinkedinUrl,
+  evaluateCompanyLinkedinSearchHit,
+  evaluateWebsiteContentMatch,
+} from '../server/lib/entity-resolver.ts';
 import {
   extractOffsiteEmailsAndNames,
   isInvestorSpvEntity,
@@ -2465,4 +2469,151 @@ test('24. World-class engine precision, deliverability safety, multi-script norm
   assert.equal(kHits[0].content, 'Why Dropps Plant-based pods');
   assert.equal(shouldSkipKeylessKeenableQuery('site:linkedin.com/in "Dropps" Founder'), true);
   assert.equal(shouldSkipKeylessKeenableQuery('site:reddit.com/r/laundry "Dropps"'), false);
+});
+
+test('LinkedIn company & person homonym guards reject Proofed editing/bakery and off-industry collisions', () => {
+  // 1. Search hit gate: Proofed! laundry brand must NEVER bind to Proofed editing company
+  assert.equal(
+    evaluateCompanyLinkedinSearchHit({
+      brandName: 'Proofed!',
+      domain: null,
+      url: 'https://www.linkedin.com/company/proofed',
+      title: 'Proofed | LinkedIn',
+      content: 'Outsourced Content Editing Services for Business. Professional editing and proofreading services.',
+    }).accepted,
+    false,
+  );
+  assert.equal(
+    evaluateCompanyLinkedinSearchHit({
+      brandName: 'Freddie',
+      domain: 'buyfreddie.com',
+      url: 'https://www.linkedin.com/company/freddie-mac',
+      title: 'Freddie Mac | LinkedIn',
+      content: 'Making home possible across the United States mortgage market.',
+    }).accepted,
+    false,
+  );
+  assert.equal(
+    evaluateCompanyLinkedinSearchHit({
+      brandName: 'Grab Green',
+      domain: 'grabgreenhome.com',
+      url: 'https://www.linkedin.com/company/grove-collaborative',
+      title: 'Grove Collaborative | LinkedIn',
+      content: 'Sustainable home care and laundry cleaning essentials.',
+    }).accepted,
+    false,
+  );
+  assert.equal(
+    evaluateCompanyLinkedinSearchHit({
+      brandName: 'Blueland',
+      domain: 'blueland.com',
+      url: 'https://www.linkedin.com/company/liveblueland?trk=public',
+      title: 'Blueland | LinkedIn',
+      content: 'Reimagining eco-friendly cleaning products and laundry detergent tablets at blueland.com.',
+    }).accepted,
+    true,
+  );
+
+  // 2. Stored LinkedIn URL hygiene auditor
+  assert.equal(
+    auditStoredCompanyLinkedinUrl({
+      brandName: 'Proofed!',
+      domain: 'liveproofed.com',
+      linkedinUrl: 'https://www.linkedin.com/company/proofed',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    auditStoredCompanyLinkedinUrl({
+      brandName: 'Nature Clean',
+      domain: 'natureclean.ca',
+      linkedinUrl: 'https://www.linkedin.com/company/force-of-nature-clean',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    auditStoredCompanyLinkedinUrl({
+      brandName: 'Rockin Green',
+      domain: 'rockingreen.com',
+      linkedinUrl: 'https://www.linkedin.com/company/rockin',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    auditStoredCompanyLinkedinUrl({
+      brandName: 'Blueland',
+      domain: 'blueland.com',
+      linkedinUrl: 'https://www.linkedin.com/company/liveblueland',
+    }).valid,
+    true,
+  );
+  assert.equal(
+    auditStoredCompanyLinkedinUrl({
+      brandName: "Cot'n Wash Inc.",
+      domain: 'dropps.com',
+      linkedinUrl: 'https://www.linkedin.com/company/dropps',
+    }).valid,
+    true,
+  );
+
+  // 3. Executive LinkedIn homonym guard: keep real Proofed! founder, block editing/bakery/zero-proof namesakes
+  const realFounder = extractPersonFromSearchHit(
+    {
+      title: 'Sherry Berkley - Founder & CEO @ Proofed · Creator of Plastic-Free Laundry Sheets | LinkedIn',
+      url: 'https://www.linkedin.com/in/sherry-berkley',
+      content: 'Founder & CEO at Proofed! plastic-free laundry detergent sheets.',
+    },
+    'Proofed',
+    'liveproofed.com',
+  );
+  assert.ok(realFounder && realFounder.fullName === 'Sherry Berkley');
+
+  assert.equal(
+    extractPersonFromSearchHit(
+      {
+        title: 'Adam Harvey - Co-founder & CEO · Editing AI and human content | LinkedIn',
+        url: 'https://www.linkedin.com/in/adamjohnharvey',
+        content: 'Co-founder & CEO at Proofed. Outsourced content editing and proofreading.',
+      },
+      'Proofed',
+      'liveproofed.com',
+    ),
+    null,
+  );
+  assert.equal(
+    extractPersonFromSearchHit(
+      {
+        title: 'Jeremiah Richardson - Owner/Head Baker · Proofed Bread Co. | LinkedIn',
+        url: 'https://www.linkedin.com/in/jeremiah-richardson-a1587382',
+        content: 'Owner/Head Baker at Proofed Bread Co.',
+      },
+      'Proofed',
+      'liveproofed.com',
+    ),
+    null,
+  );
+  assert.equal(
+    extractPersonFromSearchHit(
+      {
+        title: 'Chirasmita K. - Operations @ 222 · Co-Founder @ Zero Proofed | LinkedIn',
+        url: 'https://www.linkedin.com/in/chirasmitakompella',
+        content: 'Co-Founder at Zero Proofed.',
+      },
+      'Proofed',
+      'liveproofed.com',
+    ),
+    null,
+  );
+  assert.equal(
+    extractPersonFromSearchHit(
+      {
+        title: 'Meike Buchte - Owner and Editor · Proofed Right LLC | LinkedIn',
+        url: 'https://www.linkedin.com/in/meike-buchte-257a4a162',
+        content: 'Owner and Editor at Proofed Right LLC.',
+      },
+      'Proofed',
+      'liveproofed.com',
+    ),
+    null,
+  );
 });

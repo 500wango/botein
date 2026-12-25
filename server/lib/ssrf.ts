@@ -536,7 +536,13 @@ export function extractHtmlMetadata(html: string): HtmlMetadata {
   const linkedinPersonUrls = new Set<string>();
   for (const m of html.matchAll(/https?:\/\/(?:[a-z]+\.)?linkedin\.com\/company\/([a-z0-9_.-]+)/gi)) {
     const slug = m[1].replace(/\/+$/, '').toLowerCase();
-    if (slug && slug !== 'share' && slug !== 'mycompany') {
+    if (
+      slug &&
+      !/^\d+$/.test(slug) &&
+      !/^(share|mycompany|linkedin|shopify|squarespace|wix|wordpress|woocommerce|bigcommerce|webflow|amazon|faire|facebook|meta|instagram|tiktok|youtube|twitter|pinterest|google|stripe|paypal|klaviyo|hubspot|zendesk)$/i.test(
+        slug,
+      )
+    ) {
       linkedinCompanyUrls.add(`https://www.linkedin.com/company/${slug}`);
     }
   }

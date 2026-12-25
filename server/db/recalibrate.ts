@@ -16,6 +16,7 @@ import {
   normalizeDomain,
 } from '../lib/entity-gate.ts';
 import { mapTitleToSeniority, verifyOpportunityContacts } from '../connectors/people-waterfall.ts';
+import { auditStoredCompanyLinkedinUrl } from '../lib/entity-resolver.ts';
 import { isOffIndustrySecEntity, isSecEntityMatchingBrand } from '../connectors/sec-edgar.ts';
 import { isPromoOrNonCoreSkuTitle } from '../connectors/shopify-probe.ts';
 import { validateAmazonProductCandidate } from '../connectors/dataforseo.ts';
@@ -24,7 +25,7 @@ import { recalculateBrandOpportunity } from '../lib/scoring.ts';
 import { recomputeConnectorAttributionStats } from '../services/pipeline.ts';
 
 const OFF_INDUSTRY_LINKEDIN_TITLE_RE =
-  /\b(home\s*healthcare|home\s*health\s*care|team\s+love\s+home\s+care|wrapped\s+n\s+love\s+home\s+care|cna\b|registered\s+nurse|lpn\b|assisted\s+living|elderly\s+care|hospice|sports\s*wear|sportswear|itw\s+permatex|gasket|sealant|automotive\s+aftermarket|motorsport|causam\s+enterprises|ntrl\s+co|n\.t\.r\.l\s+company)\b/i;
+  /\b(home\s*healthcare|home\s*health\s*care|team\s+love\s+home\s+care|wrapped\s+n\s+love\s+home\s+care|cna\b|registered\s+nurse|lpn\b|assisted\s+living|elderly\s+care|hospice|sports\s*wear|sportswear|itw\s+permatex|gasket|sealant|automotive\s+aftermarket|motorsport|causam\s+enterprises|ntrl\s+co|n\.t\.r\.l\s+company|editing\s+ai|content\s+editing|outsourced\s+content|proofread(?:ing|er)?|copyedit(?:ing|or)?|owner\s+and\s+editor|freelance\s+editor|head\s+baker|bakery|bread\s+co\.?|zero\s+proofed|zero[- ]?proof|proofed\s+right|freddie\s+mac|aera\s+technology)\b/i;
 
 async function main() {
   const refreshPitches = process.argv.includes('--refresh-pitches');
@@ -41,13 +42,14 @@ async function main() {
       id: string;
       canonical_name: string;
       normalized_domain: string | null;
+      linkedin_url: string;
       aliases: string[];
       hq_country: string;
       icp_segment: string;
       metadata: Record<string, unknown>;
       ranked_country: string | null;
     }>(
-      `SELECT b.id, b.canonical_name, b.normalized_domain, b.aliases, b.hq_country, b.icp_segment, b.metadata,
+      `SELECT b.id, b.canonical_name, b.normalized_domain, b.linkedin_url, b.aliases, b.hq_country, b.icp_segment, b.metadata,
               (SELECT bmr.country_code FROM brand_market_rankings bmr
                WHERE bmr.brand_id = b.id AND bmr.workspace_id = b.workspace_id
                ORDER BY bmr.raw_rank ASC LIMIT 1) AS ranked_country
@@ -60,6 +62,7 @@ async function main() {
     let newlyBlockedGiants = 0;
     let newlyBlockedNoiseOrIndustrial = 0;
     let restoredDomains = 0;
+    let clearedMisboundCompanyLinkedin = 0;
     let purgedBadSecMatches = 0;
     let droppedThirdPartyOrPlaceholderEmails = 0;
     let droppedIrrelevantOrHomonymContacts = 0;
@@ -193,6 +196,22 @@ async function main() {
         if (b.icp_segment !== 'REJECTED') newlyBlockedNoiseOrIndustrial++;
         nextSegment = 'REJECTED';
         nextExclusion = garbage.reason;
+      }
+
+      // Deep-clean: clear misbound / off-industry / homonym company LinkedIn URLs on brands
+      if (deepClean && b.linkedin_url) {
+        const liAudit = auditStoredCompanyLinkedinUrl({
+          brandName: cleanedName,
+          domain: effectiveDomain,
+          linkedinUrl: b.linkedin_url,
+        });
+        if (!liAudit.valid) {
+          clearedMisboundCompanyLinkedin++;
+          await pool.query(
+            `UPDATE brands SET linkedin_url = '', updated_at = NOW() WHERE id = $1`,
+            [b.id],
+          );
+        }
       }
 
       await pool.query(
@@ -509,6 +528,7 @@ async function main() {
           newlyBlockedGiants,
           newlyBlockedNoiseOrIndustrial,
           restoredDomains,
+          clearedMisboundCompanyLinkedin,
           purgedBadSecMatches,
           droppedThirdPartyOrPlaceholderEmails,
           droppedIrrelevantOrHomonymContacts,

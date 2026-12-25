@@ -20,6 +20,7 @@ import {
 } from '../lib/entity-gate.ts';
 import { detectBlockedOrThinHtml, isBrowserFetchEnabled, safeBrowserRender } from '../lib/browser-fetch.ts';
 import { mapWithConcurrency } from '../lib/concurrency.ts';
+import { auditStoredCompanyLinkedinUrl } from '../lib/entity-resolver.ts';
 import { extractHtmlMetadata, htmlToText, safePublicFetch, searchSearxng, type HtmlMetadata } from '../lib/ssrf.ts';
 
 interface ShopifyProduct {
@@ -750,12 +751,18 @@ export async function probeStorefrontDomain(
     collectedReviews.push(...widgetReviews);
   }
 
+  const verifiedStorefrontLinkedin =
+    htmlMeta.linkedinCompanyUrls.find((url) => {
+      const check = auditStoredCompanyLinkedinUrl({ brandName, domain, linkedinUrl: url });
+      return check.valid || check.reason.startsWith('AMBIGUOUS_SINGLE_WORD');
+    }) || '';
+
   const brand = await upsertBrandEntity(pool, workspaceId, {
     canonicalName: brandName,
     domain,
     website: baseOrigin,
     hqCountry: marketCountry,
-    linkedinUrl: htmlMeta.linkedinCompanyUrls[0] || '',
+    linkedinUrl: verifiedStorefrontLinkedin,
     icpSegment,
     storefrontPlatform: platform,
     categories: [...detectedCats],

@@ -76,9 +76,60 @@ const KNOWN_CORPORATE_DOMAINS: Record<string, string> = {
   'rebel green': 'rebelgreen.com',
   'eco me': 'eco-me.com',
   'therapy clean': 'therapyclean.com',
+  'proofed': 'liveproofed.com',
 };
 
 const GENERIC_NON_UNIQUE_TERMS = new Set(['pods', 'sheets', 'laundry', 'soap', 'clean', 'fresh', 'pure', 'eco', 'home']);
+
+const BLOCKED_LINKEDIN_COMPANY_SLUGS = new Set([
+  'linkedin', 'share', 'mycompany', 'about', 'jobs', 'posts', 'company',
+  'shopify', 'squarespace', 'wix', 'wordpress', 'woocommerce', 'bigcommerce', 'webflow', 'magento',
+  'amazon', 'faire', 'ebay', 'walmart', 'target', 'etsy', 'alibaba', 'aliexpress',
+  'facebook', 'meta', 'instagram', 'tiktok', 'youtube', 'twitter', 'x', 'pinterest', 'reddit',
+  'google', 'apple', 'microsoft', 'stripe', 'paypal', 'klaviyo', 'mailchimp', 'hubspot', 'zendesk',
+  'cloudflare', 'aws', 'vercel', 'netlify', 'github', 'notion', 'slack', 'zoom', 'canva',
+]);
+
+const KNOWN_HOMONYM_LINKEDIN_SLUGS = new Set([
+  'proofed', // Outsourced content editing & proofreading company (not Proofed! laundry sheets)
+  'freddie-mac',
+  'aera-technology',
+  'freycommodities',
+  'ecomax-engineering',
+  'nice-film',
+  'poesie-app',
+  'presto-soft',
+  'love-home-swap',
+  'carley-coaching',
+  'magellan-midstream-partners',
+  'charles-river-canoe-',
+  'charles-river-canoe',
+  'sudarshan-chemical-industries-ltd.',
+  'sudarshan-chemical-industries-ltd',
+  'izhaandispatchservices',
+  'entrepreneur-media',
+  'al-safi-danone',
+  'molly-maid-corporate-usa',
+  'sweaty-betty',
+  'involve-audio',
+  'corporate-visions-inc-',
+  'corporate-visions-inc',
+  'planet', // Planet Labs satellite imaging
+  'wildfire',
+]);
+
+const OFF_INDUSTRY_COMPANY_LINKEDIN_RE =
+  /\b(proofread(?:ing|er)?|copyedit(?:ing|or)?|content\s+edit(?:ing|or)|editing\s+(?:services?|company|agency|ai)|editorial\s+services?|outsourced\s+content|publishing|publisher|media\s+(?:group|company|agency|network)|film\s*(?:studio|production)?|motion\s+picture|cinema|music|records|audio|podcast|software|saas|tech(?:nology|nologies)?|analytics|cloud|cybersecurity|fintech|crypto|blockchain|mortgage|freddie\s*mac|bank(?:ing)?|financial\s+services?|investment|capital|ventures|insurance|real\s*estate|realty|home\s*swap|law\s*firm|attorney|legal\s+services?|consulting|advisory|coaching|staffing|recruiting|accounting|engineering|commodities|midstream|pipeline|oil\s*(?:&|and)\s*gas|mining|aerospace|aircraft|aviation|satellite|defense|automotive|motors|dealership|healthcare|health\s*care|clinic|hospital|dental|medical|nursing|assisted\s+living|wellness\s+center|bakery|bread\s*co|restaurant|cafe|brewing|brewery|winery|spirits|zero[- ]?proof|non[- ]?alcoholic|airline|travel|canoe|kayak|dispatch|trucking|freight|agricultural|agroplus|textile\s+technology|apparel|sportswear|activewear|fashion|gaming|esports|church|ministry|university|college|school|academy)\b/gi;
+
+const OFF_INDUSTRY_LINKEDIN_SLUG_RE =
+  /(?:^|[-_.])(film|movies?|app|soft|software|tech|technology|technologies|engineering|commodities|freddie-mac|home-swap|coaching|dispatch|midstream|canoe|aircrafts?|agroplus|agricultural|english-corner|corporate-visions|audio|wellness-center|molly-maid|sweaty-betty|textile-technology|danone|media|publishing|editing|proofreading|bakery|bread|brewing|brewery|realty|mortgage|bank|ventures|capital|consulting|recruiting|staffing|clinic|hospital|dental|motors|automotive|aviation|aerospace|gaming|esports|jobs)(?:$|[-_.])/i;
+
+const GENERIC_BRAND_STOP_TOKENS = new Set([
+  'the', 'and', 'for', 'with', 'inc', 'llc', 'ltd', 'corp', 'corporation', 'co', 'company',
+  'brand', 'brands', 'usa', 'us', 'uk', 'au', 'ca', 'eu', 'global', 'international', 'group',
+  'home', 'clean', 'cleaning', 'laundry', 'products', 'shop', 'store', 'official', 'natural', 'naturals',
+  'eco', 'green', 'earth', 'pure', 'fresh', 'plus', 'pro', 'care', 'living', 'essentials', 'labs', 'lab',
+]);
 
 const OFF_INDUSTRY_DOMAIN_OR_NAME_RE =
   /\b(investment|capital|ventures|holdings|charity|foundation|church|podcast|photography|photo|photographer|homeswap|home\s*swap|seo|saas|software|analytics|fintech|crypto|edtech|k12|realty|realestate|mortgage|insurance|lawfirm|attorney|dental|dentist|clinic|hospital|music|records|film|cinema|gaming|esports|travel|airlines|booking|agency|consulting|printing|print\s*shop|signage|graphic\s*design|gr[áa]fica|comunica[çc][ãa]o\s*visual|impress[ãa]o|web\s*design|hosting|casino|betting|auto\s*repair|dealership)\b/i;
@@ -476,10 +527,23 @@ export async function resolveEntityWebsiteAndLinkedin(
 
   if (options.includeLinkedin) {
     try {
-      const liHits = await searchSearxng(`site:linkedin.com/company "${cleanName}"`, 5);
+      const anchor = domain
+        ? `("${domain}" OR laundry OR cleaning OR detergent OR household OR fragrance OR soap)`
+        : allowDistributorContext
+          ? `(wholesale OR distributor OR janitorial OR sanitation OR cleaning OR supermarket)`
+          : `(laundry OR cleaning OR detergent OR household OR fragrance OR soap OR homecare)`;
+      const liHits = await searchSearxng(`site:linkedin.com/company "${cleanName}" ${anchor}`, 5);
       for (const hit of liHits) {
-        if (/^https:\/\/(?:[a-z]+\.)?linkedin\.com\/company\/[a-z0-9_-]+/i.test(hit.url)) {
-          linkedinUrl = hit.url.split('?')[0];
+        const verdict = evaluateCompanyLinkedinSearchHit({
+          brandName: cleanName,
+          domain,
+          url: hit.url,
+          title: hit.title,
+          content: hit.content,
+          allowDistributorContext,
+        });
+        if (verdict.accepted && verdict.url) {
+          linkedinUrl = verdict.url;
           break;
         }
       }
@@ -489,6 +553,222 @@ export async function resolveEntityWebsiteAndLinkedin(
   }
 
   return { website, domain, linkedinUrl, websiteVerified };
+}
+
+function extractLinkedinCompanySlug(rawUrl: string): string {
+  const cleanUrl = (rawUrl || '').split('?')[0].trim();
+  const m = cleanUrl.match(/^https?:\/\/(?:[a-z]+\.)?linkedin\.com\/company\/([a-z0-9_.-]+)/i);
+  if (!m) return '';
+  return m[1].replace(/\/+$/, '').toLowerCase();
+}
+
+function hasUnmatchedOffIndustryTerm(text: string, brandNameLower: string): boolean {
+  const matches = text.matchAll(OFF_INDUSTRY_COMPANY_LINKEDIN_RE);
+  for (const m of matches) {
+    const term = (m[0] || '').trim().toLowerCase();
+    if (term && !brandNameLower.includes(term)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkBrandMatchesLinkedinSlugOrTitle(
+  brandName: string,
+  domain: string | null | undefined,
+  slug: string,
+  companyTitle = '',
+): { matched: boolean; reason: string } {
+  const normBrand = normalizeCompanyName(brandName);
+  const brandCompact = normBrand.replace(/\s+/g, '');
+  const cleanDom = normalizeDomain(domain || '');
+  const domainStem = cleanDom ? cleanDom.split('.')[0].replace(/[^a-z0-9]/g, '') : '';
+  const slugClean = slug.replace(/[^a-z0-9]+/g, ' ').trim();
+  const slugCompact = slug.replace(/[^a-z0-9]/g, '');
+  const slugTokens = slugClean.split(/\s+/).filter((t) => t.length >= 2);
+  const titleNorm = normalizeCompanyName(companyTitle);
+  const titleCompact = titleNorm.replace(/\s+/g, '');
+
+  if (!slugCompact || slugCompact.length < 2) {
+    return { matched: false, reason: 'EMPTY_SLUG' };
+  }
+
+  // Exact or near-exact match with domain stem (high confidence, e.g. dropps.com -> dropps, liveblueland -> blueland)
+  if (domainStem.length >= 4 && !GENERIC_BRAND_STOP_TOKENS.has(domainStem)) {
+    const allowedDomainPrefixes = /^(?:live|get|shop|buy|try|my|the|official|weare)?$/;
+    const idx = slugCompact.indexOf(domainStem);
+    const cleanPrefixContains =
+      idx === 0 || (idx > 0 && allowedDomainPrefixes.test(slugCompact.slice(0, idx)));
+    if (
+      slugCompact === domainStem ||
+      cleanPrefixContains ||
+      (slugCompact.length >= 6 &&
+        domainStem.includes(slugCompact) &&
+        slugCompact.length >= Math.ceil(domainStem.length * 0.75))
+    ) {
+      return { matched: true, reason: 'DOMAIN_STEM_MATCH' };
+    }
+  }
+
+  const allBrandTokens = normBrand.split(/\s+/).filter((t) => t.length >= 3);
+  const distinctiveTokens = allBrandTokens.filter((t) => !GENERIC_BRAND_STOP_TOKENS.has(t));
+  const targetTokens = distinctiveTokens.length > 0 ? distinctiveTokens : allBrandTokens;
+
+  // Exact compact match against normalized brand name
+  if (brandCompact.length >= 4 && (slugCompact === brandCompact || (titleCompact && titleCompact === brandCompact))) {
+    return { matched: true, reason: 'EXACT_BRAND_MATCH' };
+  }
+
+  // Multi-word brand: require majority of distinctive tokens (prevents "Marleys Monsters" -> "marley", "Rockin Green" -> "rockin", "Nature Clean" -> "force-of-nature-clean")
+  if (targetTokens.length >= 2) {
+    const slugMatches = targetTokens.filter((t) => slugCompact.includes(t) || slugTokens.includes(t));
+    const titleMatches = titleNorm ? targetTokens.filter((t) => titleNorm.includes(t)) : [];
+    const needed = Math.min(2, targetTokens.length);
+    const slugAllMatched = slugMatches.length >= needed;
+    const titleAllMatched = titleMatches.length >= needed;
+    if (slugAllMatched || (titleAllMatched && slugMatches.length >= 1)) {
+      // Guard against competitor prefix injection (e.g. "force-of-nature-clean" for "Nature Clean")
+      if (slugTokens.length >= targetTokens.length + 2 && !slugClean.startsWith(targetTokens[0])) {
+        return { matched: false, reason: 'COMPETITOR_PREFIX_MISMATCH' };
+      }
+      return { matched: true, reason: 'MULTI_TOKEN_MATCH' };
+    }
+    return { matched: false, reason: 'MULTI_TOKEN_MISMATCH' };
+  }
+
+  // Single-word brand: strict matching so "Freddie" doesn't match "freddie-mac" or "Aera" doesn't match "aera-technology"
+  if (targetTokens.length === 1) {
+    const tok = targetTokens[0];
+    const allowedQualifiers = new Set([
+      'inc', 'llc', 'ltd', 'co', 'company', 'usa', 'us', 'uk', 'au', 'ca', 'nz', 'eu', 'hq',
+      'clean', 'cleaning', 'laundry', 'home', 'homecare', 'soap', 'fragrance', 'fragrances',
+      'detergent', 'detergents', 'deterjan', 'eco', 'products', 'global', 'official', 'live',
+      'get', 'shop', 'buy', 'the', 'australia', 'pty', 'group', 'international', 'worldwide',
+    ]);
+    if (slugCompact === tok && (allBrandTokens.length === 1 || tok.length >= 8)) {
+      return { matched: true, reason: 'SINGLE_TOKEN_EXACT' };
+    }
+    const extraSlugTokens = slugTokens.filter((st) => st !== tok && !st.startsWith(tok));
+    const hasTokInSlug = slugTokens.includes(tok) || (tok.length >= 5 && slugCompact.includes(tok));
+    if (
+      hasTokInSlug &&
+      extraSlugTokens.length > 0 &&
+      extraSlugTokens.every((st) => allowedQualifiers.has(st))
+    ) {
+      return { matched: true, reason: 'SINGLE_TOKEN_QUALIFIED' };
+    }
+    if (titleNorm === tok || (titleNorm.startsWith(`${tok} `) && titleNorm.split(/\s+/).slice(1).every((w) => allowedQualifiers.has(w)))) {
+      return { matched: true, reason: 'SINGLE_TOKEN_TITLE' };
+    }
+    return { matched: false, reason: 'SINGLE_TOKEN_MISMATCH' };
+  }
+
+  return { matched: false, reason: 'NO_BRAND_TOKENS' };
+}
+
+/**
+ * Strict gate for LinkedIn company URLs discovered via web search (SearXNG / Keenable / Brave).
+ * Prevents cross-industry homonym misbinding (e.g., Proofed! laundry sheets -> Proofed editing company,
+ * Freddie laundry sheets -> Freddie Mac, Aera home fragrance -> Aera Technology).
+ */
+export function evaluateCompanyLinkedinSearchHit(input: {
+  brandName: string;
+  domain?: string | null;
+  url: string;
+  title: string;
+  content: string;
+  allowDistributorContext?: boolean;
+}): { accepted: boolean; url: string; reason: string } {
+  const slug = extractLinkedinCompanySlug(input.url);
+  if (!slug || /^\d+$/.test(slug) || BLOCKED_LINKEDIN_COMPANY_SLUGS.has(slug)) {
+    return { accepted: false, url: '', reason: 'BLOCKED_OR_INVALID_SLUG' };
+  }
+  const canonicalUrl = `https://www.linkedin.com/company/${slug}`;
+  const brandLower = input.brandName.trim().toLowerCase();
+  const cleanDom = normalizeDomain(input.domain || '');
+
+  // Strip LinkedIn boilerplate from hit title
+  const companyTitle = (input.title || '')
+    .replace(/\s*[|\-–—]\s*LinkedIn.*$/i, '')
+    .trim();
+  const slugSpaced = slug.replace(/[-_.]+/g, ' ').trim();
+  const titleAndSlug = `${slugSpaced} ${companyTitle}`.trim();
+  const fullHaystack = `${titleAndSlug} ${input.content || ''}`;
+
+  const explicitDomainInSnippet = Boolean(
+    cleanDom && fullHaystack.toLowerCase().includes(cleanDom.toLowerCase()),
+  );
+
+  // Reject known off-industry homonym slugs unless snippet explicitly cites our verified domain
+  if (KNOWN_HOMONYM_LINKEDIN_SLUGS.has(slug) && !explicitDomainInSnippet) {
+    return { accepted: false, url: '', reason: 'KNOWN_HOMONYM_SLUG' };
+  }
+
+  // Reject slugs or company titles carrying clear off-industry qualifiers
+  if (OFF_INDUSTRY_LINKEDIN_SLUG_RE.test(slug) && !explicitDomainInSnippet) {
+    const slugMatch = slug.match(OFF_INDUSTRY_LINKEDIN_SLUG_RE)?.[1]?.toLowerCase() || '';
+    if (!slugMatch || !brandLower.includes(slugMatch)) {
+      return { accepted: false, url: '', reason: 'OFF_INDUSTRY_SLUG' };
+    }
+  }
+  if (hasUnmatchedOffIndustryTerm(titleAndSlug, brandLower) && !explicitDomainInSnippet) {
+    return { accepted: false, url: '', reason: 'OFF_INDUSTRY_TITLE' };
+  }
+  if (hasUnmatchedOffIndustryTerm(fullHaystack, brandLower) && !explicitDomainInSnippet) {
+    return { accepted: false, url: '', reason: 'OFF_INDUSTRY_SNIPPET' };
+  }
+
+  // Require brand/domain identity match on slug or company title
+  const identity = checkBrandMatchesLinkedinSlugOrTitle(input.brandName, cleanDom, slug, companyTitle);
+  if (!identity.matched && !explicitDomainInSnippet) {
+    return { accepted: false, url: '', reason: identity.reason };
+  }
+
+  // Require domain proof OR explicit cleaning/home-care/fragrance (or distributor) industry proof in snippet
+  const hasCoreIndustry = CORE_CLEANING_INDUSTRY_RE.test(fullHaystack);
+  const hasDistIndustry = Boolean(input.allowDistributorContext && DISTRIBUTOR_INDUSTRY_RE.test(fullHaystack));
+  if (!explicitDomainInSnippet && !hasCoreIndustry && !hasDistIndustry) {
+    return { accepted: false, url: '', reason: 'NO_INDUSTRY_OR_DOMAIN_PROOF' };
+  }
+
+  return { accepted: true, url: canonicalUrl, reason: explicitDomainInSnippet ? 'DOMAIN_VERIFIED' : 'INDUSTRY_AND_BRAND_VERIFIED' };
+}
+
+/**
+ * Deterministic hygiene auditor for already-stored `brands.linkedin_url` values (used in DB recalibration).
+ */
+export function auditStoredCompanyLinkedinUrl(input: {
+  brandName: string;
+  domain?: string | null;
+  linkedinUrl: string;
+}): { valid: boolean; reason: string } {
+  const slug = extractLinkedinCompanySlug(input.linkedinUrl);
+  if (!slug || /^\d+$/.test(slug) || BLOCKED_LINKEDIN_COMPANY_SLUGS.has(slug)) {
+    return { valid: false, reason: 'BLOCKED_OR_NUMERIC_SLUG' };
+  }
+  if (KNOWN_HOMONYM_LINKEDIN_SLUGS.has(slug)) {
+    return { valid: false, reason: 'KNOWN_HOMONYM_SLUG' };
+  }
+
+  const brandLower = input.brandName.trim().toLowerCase();
+  const offSlugMatch = slug.match(OFF_INDUSTRY_LINKEDIN_SLUG_RE)?.[1]?.toLowerCase() || '';
+  if (offSlugMatch && !brandLower.includes(offSlugMatch)) {
+    return { valid: false, reason: `OFF_INDUSTRY_SLUG:${offSlugMatch}` };
+  }
+
+  const identity = checkBrandMatchesLinkedinSlugOrTitle(input.brandName, input.domain, slug);
+  if (!identity.matched) {
+    return { valid: false, reason: identity.reason };
+  }
+
+  // Single-word generic / ambiguous brands with NO verified domain should not retain unverified single-word LinkedIn slugs
+  const normBrand = normalizeCompanyName(input.brandName);
+  const cleanDom = normalizeDomain(input.domain || '');
+  if (!cleanDom && normBrand.split(/\s+/).length === 1 && slug.replace(/[^a-z0-9]/g, '') === normBrand && normBrand.length <= 10) {
+    return { valid: false, reason: 'AMBIGUOUS_SINGLE_WORD_WITHOUT_DOMAIN' };
+  }
+
+  return { valid: true, reason: identity.reason };
 }
 
 /**
