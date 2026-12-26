@@ -241,10 +241,11 @@ export interface SolutionCard {
 export interface AisaWalletStatus {
   configured: boolean;
   ok: boolean;
+  mcp_ok: boolean;
   key_prefix: string;
   available_usd: number;
-  used_today_usd: number;
-  used_30d_usd: number;
+  used_today_usd: number | null;
+  used_30d_usd: number | null;
   low_balance: boolean;
   error?: string;
 }

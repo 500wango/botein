@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import * as XLSX from 'xlsx';
 import { mapWithConcurrency } from '../lib/concurrency.ts';
+import { scanCandidates } from '../lib/discovery.ts';
 import {
   classifyEmailAddress,
   classifyShipperType,
@@ -23,6 +24,7 @@ import {
   aisaSearchTradeImporters,
   getAisaApiKey,
   isAisaInBalanceCooldown,
+  type AisaTradeCompanyRow,
   type AisaTradeContactRow,
 } from '../lib/aisa-gateway.ts';
 import { isBrowserFetchEnabled, safeBrowserRender } from '../lib/browser-fetch.ts';
@@ -66,7 +68,7 @@ async function enrichBrandWithAisaTradeContacts(
   companyId: string,
   knownDomain?: string,
 ): Promise<{ contactsUpserted: number; resolvedDomain: string }> {
-  if (!aisaKey || !companyId || isAisaInBalanceCooldown()) {
+  if (!aisaKey || !companyId || isAisaInBalanceCooldown(aisaKey)) {
     return { contactsUpserted: 0, resolvedDomain: '' };
   }
   const cleanKnown = normalizeDomain(knownDomain || '');
@@ -78,6 +80,7 @@ async function enrichBrandWithAisaTradeContacts(
   if (!res.ok) return { contactsUpserted: 0, resolvedDomain: '' };
 
   const resolvedDomain = normalizeDomain(res.domain || cleanKnown || '');
+  if (cleanKnown && resolvedDomain !== cleanKnown) return { contactsUpserted: 0, resolvedDomain: '' };
   if (resolvedDomain) {
     await pool.query(
       `UPDATE brands
@@ -203,11 +206,14 @@ export async function ingestCustomsRows(
   createdBrands: number;
   excludedGiants: number;
   affectedBrandIds: string[];
+  createdIds: string[];
+  changedIds: string[];
 }> {
   let insertedShipments = 0;
   let existingShipments = 0;
   let matchedBrands = 0;
-  let createdBrands = 0;
+  const createdIds = new Set<string>();
+  const changedIds = new Set<string>();
   let excludedGiants = 0;
   const affectedBrandIds = new Set<string>();
   const peerNeedle = (options.peerFilter || '').trim().toLowerCase();
@@ -240,8 +246,11 @@ export async function ingestCustomsRows(
     }
 
     // Try matching existing brand via pg_trgm (guarded by strict consignee alignment to block cross-industry homonyms)
-    const matchRes = await pool.query<{ id: string; canonical_name: string; aliases: string[] }>(
-      `SELECT id, canonical_name, aliases FROM brands
+    const domains = new Set(group.rows.map(r => normalizeDomain(r.website)).filter(Boolean));
+    if (domains.size > 1) continue;
+    const [incomingDomain] = domains;
+    const matchRes = await pool.query<{ id: string; canonical_name: string; normalized_domain: string | null; aliases: string[] }>(
+      `SELECT id, canonical_name, normalized_domain, aliases FROM brands
        WHERE workspace_id = $1
          AND (normalized_name = $2 OR similarity(normalized_name, $2) >= 0.72 OR $3 = ANY(aliases))
        ORDER BY (normalized_name = $2) DESC, similarity(normalized_name, $2) DESC
@@ -249,9 +258,12 @@ export async function ingestCustomsRows(
       [workspaceId, normConsignee, group.rawName],
     );
 
-    let brandId = matchRes.rows.find((row) =>
+    const matches = matchRes.rows.filter(row =>
+      (!incomingDomain || row.normalized_domain === incomingDomain) &&
       doesCustomsConsigneeMatchBrand(group.rawName, row.canonical_name, row.aliases || []),
-    )?.id;
+    );
+    if (matches.length > 1) continue;
+    let brandId = matches[0]?.id;
     const cats = detectCategoriesFromText(group.rows.map((x) => x.productDesc).join(' '));
 
     if (brandId) {
@@ -287,7 +299,7 @@ export async function ingestCustomsRows(
         discoverySource: 'CUSTOMS_BOL_ENGINE',
       });
       brandId = created.id;
-      if (created.created) createdBrands++;
+      if (created.created) createdIds.add(brandId);
       else matchedBrands++;
     }
 
@@ -313,14 +325,16 @@ export async function ingestCustomsRows(
       );
       if (ins.rowCount) {
         insertedShipments++;
+        changedIds.add(brandId);
       } else {
         existingShipments++;
         // Reattach orphaned records without counting them as new shipments.
-        await pool.query(
+        const linked = await pool.query(
           `UPDATE customs_shipments SET brand_id = $2
            WHERE workspace_id = $1 AND fingerprint = $3 AND brand_id IS NULL`,
           [workspaceId, brandId, fp],
         );
+        if (linked.rowCount) changedIds.add(brandId);
       }
     }
 
@@ -348,7 +362,7 @@ export async function ingestCustomsRows(
     if (isBrandedParallelReseller) {
       await pool.query(
         `UPDATE brands
-         SET icp_segment = 'B_DISTRIBUTOR',
+         SET icp_segment = CASE WHEN icp_segment IN ('REJECTED','EXCLUDED_GIANT','SELF_MANUFACTURER') THEN icp_segment ELSE 'B_DISTRIBUTOR' END,
              metadata = COALESCE(metadata, '{}'::jsonb) || '{"branded_goods_reseller": true}'::jsonb,
              updated_at = NOW()
          WHERE id = $1 AND workspace_id = $2`,
@@ -388,7 +402,9 @@ export async function ingestCustomsRows(
     insertedShipments,
     existingShipments,
     matchedBrands,
-    createdBrands,
+    createdBrands: createdIds.size,
+    createdIds: [...createdIds],
+    changedIds: [...changedIds],
     excludedGiants,
     affectedBrandIds: [...affectedBrandIds],
   };
@@ -525,6 +541,16 @@ export function parseImportYetiCompanyPage(
   return { totalShipments, suppliers, hsCodes };
 }
 
+// Search excerpts are leads, not bills of lading. Never infer a container count or origin from one.
+async function saveCustomsHint(pool: pg.Pool, workspaceId: string, brandId: string, url: string, snippet: string) {
+  await upsertSignal(pool, workspaceId, brandId, {
+    signalType: 'CUSTOMS_INDEX_HINT', trustTier: 'INFERRED_HYPOTHESIS', severityScore: 8,
+    headline: '公开海关索引出现洗护相关线索，待核实提单', summary: snippet.slice(0, 360),
+    verbatimQuotes: [{ quote: snippet.slice(0, 260), url }],
+    sourceConnectorType: 'CUSTOMS_BOL_ENGINE', sourceUrl: url, dedupKey: `importyeti:${url}`,
+  });
+}
+
 export async function probePublicCustomsIndex(
   pool: pg.Pool,
   workspaceId: string,
@@ -551,7 +577,7 @@ export async function probePublicCustomsIndex(
 
   // 1. AIsa Global Trade & Customs API FIRST ($0.005/call structured BOL records)
   const aisaKey = await getAisaApiKey(pool, workspaceId);
-  if (aisaKey && !isAisaInBalanceCooldown()) {
+  if (aisaKey && !isAisaInBalanceCooldown(aisaKey)) {
     for (const name of candidates) {
       const aisaRes = await aisaSearchCustomsShipments(pool, workspaceId, aisaKey, {
         importer: name,
@@ -613,7 +639,7 @@ export async function probePublicCustomsIndex(
           dedupKey: `aisa-bol:${brandId}`,
         });
         const matchedImporterId = relevant.find((r) => r.importerId)?.importerId;
-        if (matchedImporterId && !isAisaInBalanceCooldown()) {
+        if (matchedImporterId && !isAisaInBalanceCooldown(aisaKey)) {
           const domRow = (
             await pool.query<{ normalized_domain: string | null }>('SELECT normalized_domain FROM brands WHERE id = $1', [brandId])
           ).rows[0];
@@ -709,53 +735,7 @@ export async function probePublicCustomsIndex(
           }
         }
 
-        const hsMatch = snippet.match(/\b(340[125](?:\.\d{2})?)\b/)?.[1] || '3402';
-        const dateMatch = snippet.match(/\b(\d{2}\/\d{2}\/20\d{2})\b/)?.[1];
-        let isoDate: string | null = null;
-        if (dateMatch) {
-          const [mm, dd, yyyy] = dateMatch.split('/');
-          isoDate = `${yyyy}-${mm}-${dd}`;
-        }
-        const supplierMatch =
-          snippet.match(/top supplier is ([A-Za-z0-9\s&.,'-]{4,60}?)(?:\.|They|\s*·)/i)?.[1]?.trim() ||
-          snippet.match(/supplier\.?\s*([A-Z][A-Za-z0-9\s&.,-]{4,60}?)(?:\s*·|\s*\d+\.)/i)?.[1]?.trim() ||
-          'Overseas Supplier (ImportYeti Index)';
-        const shipperType = classifyShipperType(supplierMatch);
-
-        const fp = createHash('sha256').update(`${brandId}|${hit.url}|${supplierMatch}`).digest('hex');
-        await pool.query(
-          `INSERT INTO customs_shipments (
-            workspace_id, brand_id, fingerprint, consignee_raw, consignee_normalized,
-            shipper_raw, shipper_type, shipper_country, hs_code, product_desc, teu_count, arrival_date, source_ref
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,'CN',$8,$9,1,$10,$11)
-          ON CONFLICT (workspace_id, fingerprint) DO NOTHING`,
-          [
-            workspaceId,
-            brandId,
-            fp,
-            name,
-            normalizeCompanyName(name),
-            supplierMatch,
-            shipperType,
-            hsMatch,
-            snippet.slice(0, 280),
-            isoDate,
-            hit.url,
-          ],
-        );
-
-        await upsertSignal(pool, workspaceId, brandId, {
-          signalType: shipperType === 'TRADING_CO' ? 'TRADING_CO_IMPORTER' : 'OEM_IMPORTER',
-          trustTier: 'STRUCTURED_FACT',
-          severityScore: shipperType === 'TRADING_CO' ? 24 : 21,
-          sampleSize: 1,
-          headline: `公开提单索引命中美国海运进口记录（${hit.title.replace(/\s*-\s*ImportYeti.*$/i, '')}）`,
-          summary: snippet.slice(0, 360),
-          verbatimQuotes: [{ quote: snippet.slice(0, 260), url: hit.url }],
-          sourceConnectorType: 'CUSTOMS_BOL_ENGINE',
-          sourceUrl: hit.url,
-          dedupKey: `importyeti:${hit.url}`,
-        });
+        await saveCustomsHint(pool, workspaceId, brandId, hit.url, snippet);
         foundCount++;
         break;
       }
@@ -770,25 +750,17 @@ export async function runCustomsPublicRadar(
   pool: pg.Pool,
   workspaceId: string,
   maxImporters = 10,
-): Promise<{
-  discovered: number;
-  qualified: number;
-  excludedGiants: number;
-  contactsEnriched: number;
-  brandIds: string[];
-  errors: string[];
-}> {
-  const rows: RawCustomsRow[] = [];
+) {
+  const hints = new Map<string, { name: string; snippet: string; url: string }>();
   const errors: string[] = [];
-  const importerMetaByNorm = new Map<string, { companyId: string; website: string }>();
+  const qualifiedCompanies: AisaTradeCompanyRow[] = [];
 
   // 1. AIsa Global Trade & Customs API FIRST:
   //    Step 1A: `trade.companies.search` (exclude_forwarders=true) finds real US detergent importers with company_id & website;
   //    Step 1B: `trade.companies.id.shipments` fetches each real importer's recent bills of lading & overseas shippers;
   //    Step 1C: `trade.companies.id.contacts` enriches verified purchasing / management / operations emails directly!
   const aisaKey = await getAisaApiKey(pool, workspaceId);
-  let usedAisaCustoms = false;
-  if (aisaKey && !isAisaInBalanceCooldown()) {
+  if (aisaKey && !isAisaInBalanceCooldown(aisaKey)) {
     const companyQueries: Array<{ hsCode?: string; product: string; importerCountry: string }> = [
       { product: 'laundry pods', importerCountry: 'US' },
       { product: 'dishwasher pods', importerCountry: 'US' },
@@ -796,13 +768,14 @@ export async function runCustomsPublicRadar(
       { hsCode: '340250', product: 'detergent', importerCountry: 'US' },
     ];
     const seenCompanyIds = new Set<string>();
-    const qualifiedCompanies: Array<{ id: string; name: string; website: string; sampleProduct: string }> = [];
 
     for (const q of companyQueries) {
-      if (isAisaInBalanceCooldown() || qualifiedCompanies.length >= maxImporters) break;
+      if (isAisaInBalanceCooldown(aisaKey) || qualifiedCompanies.length >= maxImporters) break;
       const compRes = await aisaSearchTradeImporters(pool, workspaceId, aisaKey, { ...q, limit: 10 });
-      if (compRes.reason === 'INSUFFICIENT_BALANCE') break;
-      if (!compRes.ok) continue;
+      if (!compRes.ok) {
+        errors.push(`海关公司检索失败：${compRes.reason || '服务不可用'}`);
+        break;
+      }
 
       for (const c of compRes.companies) {
         if (seenCompanyIds.has(c.id)) continue;
@@ -827,43 +800,34 @@ export async function runCustomsPublicRadar(
         if (/\b(tide|ariel|downy|persil|gain|finish quantum|cascade)\b/i.test(c.sampleProduct)) {
           continue;
         }
-        qualifiedCompanies.push({
-          id: c.id,
-          name: c.name,
-          website: c.website,
-          sampleProduct: c.sampleProduct,
-        });
+        qualifiedCompanies.push(c);
         if (qualifiedCompanies.length >= maxImporters) break;
       }
     }
-
-    await mapWithConcurrency(qualifiedCompanies, 4, async (comp) => {
-      if (isAisaInBalanceCooldown()) return;
-      const norm = normalizeCompanyName(comp.name);
-      if (norm) importerMetaByNorm.set(norm, { companyId: comp.id, website: comp.website });
-
-      const shipRes = await aisaGetTradeCompanyShipments(pool, workspaceId, aisaKey, comp.id, {
-        product: 'detergent',
-        limit: 3,
-      });
-      if (shipRes.reason === 'INSUFFICIENT_BALANCE') return;
-      const relevantShips = (shipRes.ok ? shipRes.rows : []).filter((r) =>
-        isHouseholdCleaningCustomsCargo(r.hsCode, r.productDesc, r.consignee || comp.name),
-      );
-      // Never fabricate synthetic China shipment rows when zero verifiable cleaning shipments exist
-      if (relevantShips.length > 0) {
-        usedAisaCustoms = true;
-        for (const r of relevantShips) {
-          rows.push({
-            ...r,
-            consignee: r.consignee || comp.name,
-            importerId: comp.id,
-            website: comp.website,
-          });
-        }
-      }
-    });
   }
+
+  let contactsEnriched = 0;
+  const batch = await scanCandidates(pool, workspaceId, 'CUSTOMS_BOL_ENGINE', qualifiedCompanies, maxImporters, errors,
+    comp => ({ key: comp.id, name: comp.name }), async comp => {
+      const shipRes = await aisaGetTradeCompanyShipments(pool, workspaceId, aisaKey, comp.id, {
+        product: 'detergent', limit: 3,
+      });
+      if (!shipRes.ok) throw new Error(`提单查询失败：${shipRes.reason || '服务不可用'}`);
+      const shipments = shipRes.rows.filter(r =>
+        (!r.importerId || r.importerId === comp.id) && normalizeCompanyName(r.consignee) === normalizeCompanyName(comp.name) &&
+        isHouseholdCleaningCustomsCargo(r.hsCode, r.productDesc, r.consignee || comp.name),
+      ).map(r => ({ ...r, importerId: comp.id, website: comp.website }));
+      if (!shipments.length) return;
+      const result = await ingestCustomsRows(pool, workspaceId, shipments, { sourceRef: 'AISA_GLOBAL_TRADE_API' });
+      const id = result.affectedBrandIds[0];
+      if (!id) return;
+      const created = result.createdIds.includes(id);
+      if (created && !isAisaInBalanceCooldown(aisaKey)) {
+        const enriched = await enrichBrandWithAisaTradeContacts(pool, workspaceId, aisaKey, id, comp.id, comp.website);
+        contactsEnriched += enriched.contactsUpserted;
+      }
+      return { id, created };
+    });
 
   // 2. Public ImportYeti index FALLBACK (runs when AIsa didn't yield enough importers)
   const queries = [
@@ -871,7 +835,7 @@ export async function runCustomsPublicRadar(
     'site:importyeti.com/company "dishwasher" OR "laundry pods" "3402"',
   ];
 
-  if (rows.length < Math.max(4, Math.floor(maxImporters / 2))) {
+  if (qualifiedCompanies.length < Math.max(4, Math.floor(maxImporters / 2))) {
     for (const q of queries) {
       try {
         const hits = await searchSearxng(q, 10);
@@ -882,22 +846,9 @@ export async function runCustomsPublicRadar(
           const snippet = hit.content || '';
           // Skip non-chemical machinery or food records
           if (/\b(needle|sewing|boneless|wings|chicken|meat|machinery|mouse|play stand)\b/i.test(snippet)) continue;
-          const hs = snippet.match(/\b(340[125](?:\.\d{2})?)\b/)?.[1] || '3402.90';
-          const supplier =
-            snippet.match(/top supplier is ([A-Za-z0-9\s&.,'-]{4,60}?)(?:\.|They|\s*·)/i)?.[1]?.trim() ||
-            snippet.match(/supplier\.?\s*([A-Z][A-Za-z0-9\s&.,-]{4,55}?)(?:\s*·|\s*\d+\.)/i)?.[1]?.trim() ||
-            'Overseas Detergent Supplier';
-          rows.push({
-            consignee: companyTitle,
-            shipper: supplier,
-            shipperCountry: 'CN',
-            hsCode: hs,
-            productDesc: snippet.slice(0, 260),
-            teu: 1,
-            weightKg: null,
-            arrivalDate: null,
-            sourceRef: hit.url,
-          });
+          if (isNonCleaningCustomsNoiseCompany(companyTitle) || !isHouseholdCleaningCustomsCargo('', snippet, companyTitle)) continue;
+          const key = normalizeCompanyName(companyTitle);
+          if (key && !hints.has(key)) hints.set(key, { name: companyTitle, snippet, url: hit.url });
         }
       } catch (e) {
         errors.push(`Customs radar: ${e instanceof Error ? e.message : String(e)}`);
@@ -905,45 +856,25 @@ export async function runCustomsPublicRadar(
     }
   }
 
-  const res = await ingestCustomsRows(pool, workspaceId, rows, {
-    sourceRef: usedAisaCustoms ? 'AISA_GLOBAL_TRADE_API' : 'IMPORTYETI_PUBLIC_INDEX',
-    resolveDomains: true,
-  });
-
-  // Step 1C: Enrich purchasing/management/operations verified contacts via AIsa `trade.companies.id.contacts`
-  let contactsEnriched = 0;
-  if (aisaKey && !isAisaInBalanceCooldown() && res.affectedBrandIds.length > 0 && importerMetaByNorm.size > 0) {
-    const brandRows = (
-      await pool.query<{ id: string; normalized_name: string; normalized_domain: string | null; aliases: string[] }>(
-        'SELECT id, normalized_name, normalized_domain, aliases FROM brands WHERE workspace_id = $1 AND id = ANY($2::uuid[])',
-        [workspaceId, res.affectedBrandIds],
-      )
-    ).rows;
-    await mapWithConcurrency(brandRows, 4, async (b) => {
-      if (isAisaInBalanceCooldown()) return;
-      const meta =
-        importerMetaByNorm.get(b.normalized_name) ||
-        (b.aliases || []).map((a) => importerMetaByNorm.get(normalizeCompanyName(a))).find(Boolean);
-      if (!meta?.companyId) return;
-      const enriched = await enrichBrandWithAisaTradeContacts(
-        pool,
-        workspaceId,
-        aisaKey,
-        b.id,
-        meta.companyId,
-        b.normalized_domain || meta.website,
-      );
-      contactsEnriched += enriched.contactsUpserted;
+  const index = await scanCandidates(pool, workspaceId, 'CUSTOMS_BOL_ENGINE', [...hints.values()],
+    maxImporters - batch.createdIds.length, errors, h => ({ key: h.url, name: h.name }), async h => {
+      const links = await resolveEntityWebsiteAndLinkedin(h.name, 'detergent cleaning importer');
+      if (!links.websiteVerified || !links.domain) return;
+      const brand = await upsertBrandEntity(pool, workspaceId, {
+        canonicalName: h.name, domain: links.domain, website: links.website,
+        categories: detectCategoriesFromText(h.snippet), discoverySource: 'CUSTOMS_BOL_ENGINE',
+      });
+      if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(brand.icpSegment)) return;
+      await saveCustomsHint(pool, workspaceId, brand.id, h.url, h.snippet);
+      return brand;
     });
-  }
-
+  const brandIds = [...batch.brandIds, ...index.brandIds];
   return {
-    discovered: rows.length,
-    qualified: res.matchedBrands + res.createdBrands,
-    excludedGiants: res.excludedGiants,
-    contactsEnriched,
-    brandIds: res.affectedBrandIds,
-    errors,
+    brandIds, createdIds: [...batch.createdIds, ...index.createdIds],
+    skipped: batch.skipped + index.skipped, filtered: batch.filtered + index.filtered,
+    failed: batch.failed + index.failed, deferred: batch.deferred + index.deferred,
+    discovered: qualifiedCompanies.length + hints.size, qualified: brandIds.length,
+    excludedGiants: 0, contactsEnriched, errors,
   };
 }
 
@@ -1026,7 +957,7 @@ export async function huntPeerFactoryBuyers(
   if (!aisaKey) {
     throw new Error('未配置 AISA_API_KEY，无法调用 AIsa 全球海关提单反查接口');
   }
-  if (isAisaInBalanceCooldown()) {
+  if (isAisaInBalanceCooldown(aisaKey)) {
     throw new Error('当前 AIsa 账户余额不足，请先前往 aisa.one 充值后再试');
   }
 
@@ -1068,7 +999,7 @@ export async function huntPeerFactoryBuyers(
   }
 
   for (const comp of qualifiedCompanies) {
-    if (isAisaInBalanceCooldown()) break;
+    if (isAisaInBalanceCooldown(aisaKey)) break;
     const shipRes = await aisaGetTradeCompanyShipments(pool, workspaceId, aisaKey, comp.id, { limit: 5 });
     const relevantShips = (shipRes.ok ? shipRes.rows : []).filter((r) => isCleaningRelevantCustomsCargo(r.hsCode, r.productDesc));
 
@@ -1106,7 +1037,7 @@ export async function huntPeerFactoryBuyers(
   }
 
   // Step 2: Supplement with direct `trade.shipments.search(exporter: cleanPeer)` if companies.search had few cleaning matches
-  if (!isAisaInBalanceCooldown() && importerMetaByNorm.size < Math.min(3, maxBuyers)) {
+  if (!isAisaInBalanceCooldown(aisaKey) && importerMetaByNorm.size < Math.min(3, maxBuyers)) {
     const shipFallback = await aisaSearchCustomsShipments(pool, workspaceId, aisaKey, {
       exporter: cleanPeer,
       importerCountry,
@@ -1173,7 +1104,7 @@ export async function huntPeerFactoryBuyers(
       const meta =
         importerMetaByNorm.get(b.normalized_name) ||
         (b.aliases || []).map((a) => importerMetaByNorm.get(normalizeCompanyName(a))).find(Boolean);
-      if (meta?.companyId && !isAisaInBalanceCooldown()) {
+      if (meta?.companyId && !isAisaInBalanceCooldown(aisaKey)) {
         const enriched = await enrichBrandWithAisaTradeContacts(
           pool,
           workspaceId,

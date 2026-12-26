@@ -1131,6 +1131,8 @@ export function clusterReviewDefects(reviews: ReviewItem[]): ClusteredDefect[] {
   return results.sort((a, b) => b.count - a.count);
 }
 
+export class BrandIdentityConflict extends Error {}
+
 export interface UpsertBrandInput {
   canonicalName: string;
   website?: string;
@@ -1213,23 +1215,21 @@ export async function upsertBrandEntity(
       ).rows[0]
     : undefined;
 
-  // 2. Fuzzy pg_trgm corporate / alias resolution (uses indexable `%` operator for GIN acceleration!)
+  // Name similarity is a review hint, never authority to merge two domains.
   if (!existing && normName.length >= 3) {
-    existing = (
-      await pool.query<{ id: string; canonical_name: string; icp_segment: IcpSegment; normalized_domain: string | null }>(
-        `SELECT id, canonical_name, icp_segment, normalized_domain
-         FROM brands
-         WHERE workspace_id = $1
-           AND (
-             normalized_name = $2
-             OR (normalized_name % $2 AND similarity(normalized_name, $2) >= 0.78)
-             OR $3 = ANY(aliases)
-           )
-         ORDER BY (normalized_name = $2) DESC, similarity(normalized_name, $2) DESC
-         LIMIT 1`,
-        [workspaceId, normName, input.canonicalName.trim()],
-      )
-    ).rows[0];
+    const matches = await pool.query<{
+      id: string; canonical_name: string; icp_segment: IcpSegment; normalized_domain: string | null;
+      same_source: boolean;
+    }>(
+      `SELECT id, canonical_name, icp_segment, normalized_domain, $5 = ANY(discovery_sources) AS same_source
+       FROM brands WHERE workspace_id = $1 AND (normalized_name = $2 OR $3 = ANY(aliases))
+         AND ($4 = '' OR NULLIF(normalized_domain, '') IS NULL) LIMIT 2`,
+      [workspaceId, normName, rawName, normDomain, input.discoverySource],
+    );
+    if (matches.rows.length > 1 || (matches.rows[0] && !matches.rows[0].same_source)) {
+      throw new BrandIdentityConflict(`同名企业缺少唯一归属证据，暂不合并：${rawName}`);
+    }
+    existing = matches.rows[0];
   }
 
   const aliases = [...new Set([rawName, cleanedCanonicalName, ...(input.aliases || [])].filter(Boolean))];

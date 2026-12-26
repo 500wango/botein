@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { scanCandidates } from '../lib/discovery.ts';
 import type { ProductCategory } from '../config.ts';
 import {
   classifyShipperType,
@@ -76,6 +77,7 @@ export function aggregateGovContractBuyers(records: GovAwardRecord[]): GovBuyerA
 
     const amt = Number.isFinite(Number(r.awardAmount)) && Number(r.awardAmount) > 0 ? Number(r.awardAmount) : 0;
     const prev = map.get(norm);
+    if (r.awardId && prev?.awardIds.has(r.awardId)) continue;
     if (!prev) {
       map.set(norm, {
         recipientName,
@@ -116,44 +118,43 @@ export function aggregateGovContractBuyers(records: GovAwardRecord[]): GovBuyerA
     .sort((a, b) => b.poCount * 20_000 + b.totalAwardUsd - (a.poCount * 20_000 + a.totalAwardUsd));
 }
 
-async function queryUsaSpendingAwards(filters: Record<string, unknown>, limit = 50): Promise<GovAwardRecord[]> {
-  try {
-    const res = await fetch(USA_SPENDING_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'BoteinResearch/2.0 (ops@lancco.com)',
-      },
-      body: JSON.stringify({
-        fields: ['Award ID', 'Recipient Name', 'Award Amount', 'Description'],
-        filters,
-        page: 1,
-        limit,
-        sort: 'Award Amount',
-        order: 'desc',
-      }),
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      results?: Array<{
-        'Award ID'?: string;
-        'Recipient Name'?: string;
-        'Award Amount'?: number;
-        Description?: string;
-        generated_internal_id?: string;
-      }>;
-    };
-    return (data.results || []).map((x) => ({
-      awardId: String(x['Award ID'] || ''),
-      internalId: String(x.generated_internal_id || ''),
-      recipientName: String(x['Recipient Name'] || ''),
-      awardAmount: Number(x['Award Amount'] || 0),
-      description: String(x.Description || ''),
-    }));
-  } catch {
-    return [];
-  }
+async function queryUsaSpendingAwards(filters: Record<string, unknown>, page: number, limit: number) {
+  const res = await fetch(USA_SPENDING_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'BoteinResearch/2.0 (ops@lancco.com)',
+    },
+    body: JSON.stringify({
+      fields: ['Award ID', 'Recipient Name', 'Award Amount', 'Description'],
+      filters,
+      page,
+      limit,
+      sort: 'Award Amount',
+      order: 'desc',
+    }),
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!res.ok) throw new Error(`USAspending HTTP ${res.status}`);
+  const data = (await res.json()) as {
+    page_metadata?: { hasNext?: boolean };
+    results?: Array<{
+      'Award ID'?: string;
+      'Recipient Name'?: string;
+      'Award Amount'?: number;
+      Description?: string;
+      generated_internal_id?: string;
+    }>;
+  };
+  if (!Array.isArray(data.results)) throw new Error('USAspending 未返回有效订单列表');
+  const records: GovAwardRecord[] = data.results.map((x) => ({
+    awardId: String(x['Award ID'] || ''),
+    internalId: String(x.generated_internal_id || ''),
+    recipientName: String(x['Recipient Name'] || ''),
+    awardAmount: Number(x['Award Amount'] || 0),
+    description: String(x.Description || ''),
+  }));
+  return { records, more: data.page_metadata?.hasNext ?? records.length === limit };
 }
 
 async function fetchAwardRecipientProfile(internalId: string): Promise<{
@@ -199,55 +200,43 @@ export async function runGovContractBuyersSync(
   pool: pg.Pool,
   workspaceId: string,
   maxBuyers = 15,
-): Promise<{
-  totalAwardsScanned: number;
-  qualified: number;
-  excludedGiants: number;
-  brandIds: string[];
-  errors: string[];
-}> {
+) {
   const errors: string[] = [];
+  // Resume only a successfully consumed page. A failed run must not advance the feed.
+  const last = await pool.query<{ page: number }>(
+    `SELECT (metrics->>'next_page')::int AS page FROM source_sync_runs
+     WHERE workspace_id = $1 AND connector_type = 'GOV_CONTRACT_BUYERS' AND status = 'SUCCEEDED'
+       AND metrics ? 'next_page' ORDER BY finished_at DESC LIMIT 1`, [workspaceId],
+  );
+  const page = last.rows[0]?.page || 1;
+  const today = new Date().toISOString().slice(0, 10);
   const [podBatch, dishBatch] = await Promise.all([
     queryUsaSpendingAwards(
       {
         keywords: ['laundry pods', 'detergent pacs', 'laundry detergent', 'detergent tablet'],
         award_type_codes: ['A', 'B', 'C', 'D'],
-        time_period: [{ start_date: '2022-01-01', end_date: '2026-12-31' }],
+        time_period: [{ start_date: '2022-01-01', end_date: today }],
       },
-      60,
+      page, 60,
     ),
     queryUsaSpendingAwards(
       {
         keywords: ['dishwasher detergent', 'dishwasher pods', 'dishwashing compound'],
         psc_codes: ['7930'],
         award_type_codes: ['A', 'B', 'C', 'D'],
-        time_period: [{ start_date: '2021-01-01', end_date: '2026-12-31' }],
+        time_period: [{ start_date: '2021-01-01', end_date: today }],
       },
-      50,
+      page, 50,
     ),
   ]);
 
-  const rawRecords = [...podBatch, ...dishBatch];
+  const rawRecords = [...podBatch.records, ...dishBatch.records];
   const aggregated = aggregateGovContractBuyers(rawRecords);
 
-  const existingNorms = new Set(
-    (
-      await pool.query<{ normalized_name: string }>(
-        "SELECT normalized_name FROM brands WHERE workspace_id = $1 AND 'GOV_CONTRACT_BUYERS' = ANY(discovery_sources)",
-        [workspaceId],
-      )
-    ).rows.map((r) => r.normalized_name),
-  );
-
-  const pending = aggregated.filter((a) => !existingNorms.has(a.normalizedName));
-  const batch = (pending.length ? pending : aggregated).slice(0, maxBuyers);
-
-  let qualified = 0;
   let excludedGiants = 0;
-  const brandIds: string[] = [];
-
-  for (const buyer of batch) {
-    try {
+  const batch = await scanCandidates(pool, workspaceId, 'GOV_CONTRACT_BUYERS', aggregated, maxBuyers, errors,
+    buyer => ({ key: `${buyer.normalizedName}:${buyer.topAwardId}`, name: buyer.recipientName }),
+    async (buyer) => {
       const giant = detectGiantParent(buyer.recipientName);
       const selfMfg = detectSelfManufacturer(buyer.recipientName);
       if (giant.isGiant || selfMfg.isSelfMfg) {
@@ -259,7 +248,7 @@ export async function runGovContractBuyersSync(
           metadata: selfMfg.isSelfMfg ? { exclusion_reason: selfMfg.reason } : {},
         });
         excludedGiants++;
-        continue;
+        return;
       }
 
       const profile = await fetchAwardRecipientProfile(buyer.topAwardInternalId);
@@ -267,20 +256,16 @@ export async function runGovContractBuyersSync(
 
       let probed = null;
       if (links.domain) {
-        try {
-          probed = await probeStorefrontDomain(pool, workspaceId, links.domain, {
-            discoverySource: 'GOV_CONTRACT_BUYERS',
-            hintBrandName: buyer.recipientName,
-            icpSegmentHint: 'B_DISTRIBUTOR',
-          });
-        } catch {
-          // distributor corporate site probe is optional
-        }
+        probed = await probeStorefrontDomain(pool, workspaceId, links.domain, {
+          discoverySource: 'GOV_CONTRACT_BUYERS',
+          hintBrandName: buyer.recipientName,
+          icpSegmentHint: 'B_DISTRIBUTOR',
+        });
       }
 
       if (probed?.excludedGiant) {
         excludedGiants++;
-        continue;
+        return;
       }
 
       const awardUrl = buyer.topAwardInternalId
@@ -297,25 +282,25 @@ export async function runGovContractBuyersSync(
         buyer_kind: wholesaleCls.buyerKind || 'GOV_PROCUREMENT',
       };
 
-      const brandId = probed?.brandId
-        ? probed.brandId
-        : (
-            await upsertBrandEntity(pool, workspaceId, {
-              canonicalName: buyer.recipientName,
-              domain: links.domain,
-              website: links.website,
-              linkedinUrl: links.linkedinUrl,
-              icpSegment: 'B_DISTRIBUTOR',
-              categories: buyer.categories,
-              discoverySource: 'GOV_CONTRACT_BUYERS',
-              metadata: metaPatch,
-            })
-          ).id;
+      const brand = probed
+        ? { id: probed.brandId, created: probed.created, icpSegment: probed.icpSegment }
+        : await upsertBrandEntity(pool, workspaceId, {
+          canonicalName: buyer.recipientName,
+          domain: links.domain,
+          website: links.website,
+          linkedinUrl: links.linkedinUrl,
+          icpSegment: 'B_DISTRIBUTOR',
+          categories: buyer.categories,
+          discoverySource: 'GOV_CONTRACT_BUYERS',
+          metadata: metaPatch,
+        });
+      if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(brand.icpSegment)) return;
+      const brandId = brand.id;
 
       // Ensure PO metadata & B_DISTRIBUTOR segment are preserved even when storefront probe ran first
       await pool.query(
         `UPDATE brands SET
-           icp_segment = CASE WHEN icp_segment IN ('EXCLUDED_GIANT', 'SELF_MANUFACTURER') THEN icp_segment ELSE 'B_DISTRIBUTOR' END,
+           icp_segment = CASE WHEN icp_segment IN ('EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED') THEN icp_segment ELSE 'B_DISTRIBUTOR' END,
            metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
            updated_at = NOW()
          WHERE id = $1`,
@@ -325,11 +310,12 @@ export async function runGovContractBuyersSync(
       const poSample = buyer.descriptions.slice(0, 3).map((d, i) => `[${buyer.awardIds[i] || 'PO'}] ${d}`).join('；');
       await upsertSignal(pool, workspaceId, brandId, {
         signalType: 'CONTRACT_PO_BUYER',
+        snapshot: true,
         trustTier: 'STRUCTURED_FACT',
         severityScore: buyer.totalAwardUsd >= 40_000 || buyer.poCount >= 2 ? 23 : 19,
         sampleSize: buyer.poCount,
-        headline: `美国政府/机构大宗采购中标分销商（${buyer.poCount} 笔洗涤/清洁订单，合计 $${buyer.totalAwardUsd.toLocaleString('en-US')}）`,
-        summary: `USAspending 官方中标档案证实「${buyer.recipientName}」持续中标美国联邦/商用洗涤剂与凝珠供货合同${
+        headline: `美国政府/机构大宗采购中标分销商（本批 ${buyer.poCount} 笔洗涤/清洁订单，合计 $${buyer.totalAwardUsd.toLocaleString('en-US')}）`,
+        summary: `USAspending 官方中标档案显示「${buyer.recipientName}」有洗涤或清洁用品供货记录${
           profile.hqAddress ? `，总部位于 ${profile.hqAddress}` : ''
         }。典型中标物料：${poSample}`,
         verbatimQuotes: buyer.descriptions.slice(0, 3).map((desc, idx) => ({
@@ -341,18 +327,9 @@ export async function runGovContractBuyersSync(
         dedupKey: `usaspending:${buyer.normalizedName}`,
       });
 
-      qualified++;
-      brandIds.push(brandId);
-    } catch (e) {
-      errors.push(`${buyer.recipientName}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
+      return brand;
+    });
 
-  return {
-    totalAwardsScanned: rawRecords.length,
-    qualified,
-    excludedGiants,
-    brandIds,
-    errors,
-  };
+  const nextPage = batch.deferred || batch.failed ? page : podBatch.more || dishBatch.more ? page + 1 : 1;
+  return { ...batch, page, nextPage, totalAwardsScanned: rawRecords.length, qualified: batch.brandIds.length, excludedGiants, errors };
 }

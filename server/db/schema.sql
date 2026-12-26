@@ -141,6 +141,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_brands_ws_domain
 CREATE INDEX IF NOT EXISTS idx_brands_norm_name_trgm
   ON brands USING GIN (normalized_name gin_trgm_ops);
 
+-- Progress for mutable directories/rankings. Empty signature = retry, not completed.
+CREATE TABLE IF NOT EXISTS source_candidates (
+  workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  connector_type TEXT NOT NULL,
+  candidate_key TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  brand_id UUID REFERENCES brands(id) ON DELETE CASCADE,
+  needs_scoring BOOLEAN NOT NULL DEFAULT FALSE,
+  checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (workspace_id, connector_type, candidate_key)
+);
+
 -- 8. Structured Shelf SKUs (Shopify / Amazon / Retail)
 CREATE TABLE IF NOT EXISTS brand_skus (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

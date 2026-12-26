@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import { getConfig, unsealSecret } from '../config.ts';
 import { canSpendBudget, reconcileReservedBudget, reserveBudget } from '../connectors/dataforseo.ts';
@@ -10,8 +11,9 @@ export interface AisaAccountStatus {
   ok: boolean;
   keyPrefix: string;
   availableUsd: number;
-  usedTodayUsd: number;
-  used30dUsd: number;
+  usedTodayUsd: number | null;
+  used30dUsd: number | null;
+  mcpOk: boolean;
   lowBalance: boolean;
   error?: string;
 }
@@ -28,38 +30,27 @@ export interface AisaToolCallResult<T = unknown> {
 
 // Per-key circuit breakers & bounded TTL-LRU caches so paid AIsa tools never double-bill or leak across tenants
 const aisaInsufficientByKey = new Map<string, number>();
-const aisaKeyCache = new TtlLruCache<string, string>(64, 60_000);
 const aisaToolCache = new TtlLruCache<string, AisaToolCallResult<unknown>>(1000, 20 * 60_000);
 const inflightAisaCalls = new Map<string, Promise<AisaToolCallResult<unknown>>>();
 const aisaConcurrencySem = new Semaphore(6);
-let cachedAccountStatus: { keyHash: string; fetchedAt: number; status: AisaAccountStatus } | null = null;
+const accountCache = new TtlLruCache<string, AisaAccountStatus>(64, 60_000);
 
-function keyScope(apiKey?: string): string {
-  const clean = String(apiKey || '').trim();
-  return clean ? clean.slice(0, 16) : '__default__';
+function keyScope(apiKey: string): string {
+  return createHash('sha256').update(apiKey.trim()).digest('hex');
 }
 
 export function resetAisaGatewayStateForTests(): void {
   aisaInsufficientByKey.clear();
-  aisaKeyCache.clear();
   aisaToolCache.clear();
   inflightAisaCalls.clear();
-  cachedAccountStatus = null;
+  accountCache.clear();
 }
 
-export function isAisaInBalanceCooldown(apiKey?: string): boolean {
-  const now = Date.now();
-  if (apiKey) {
-    return now < (aisaInsufficientByKey.get(keyScope(apiKey)) || 0);
-  }
-  // Backwards-compatible check when no key passed
-  for (const until of aisaInsufficientByKey.values()) {
-    if (now < until) return true;
-  }
-  return false;
+export function isAisaInBalanceCooldown(apiKey: string): boolean {
+  return Date.now() < (aisaInsufficientByKey.get(keyScope(apiKey)) || 0);
 }
 
-function markAisaInsufficientBalance(cooldownMs = 5 * 60_000, apiKey?: string): void {
+function markAisaInsufficientBalance(cooldownMs: number, apiKey: string): void {
   aisaInsufficientByKey.set(keyScope(apiKey), Date.now() + cooldownMs);
 }
 
@@ -67,9 +58,6 @@ function markAisaInsufficientBalance(cooldownMs = 5 * 60_000, apiKey?: string): 
  * Resolve AIsa API key from DB (`DATAFORSEO_AMAZON` saved credentials when Bearer `sk-aisa-...`) or `.env` `AISA_API_KEY`.
  */
 export async function getAisaApiKey(pool: pg.Pool, workspaceId: string): Promise<string> {
-  const cached = aisaKeyCache.get(workspaceId);
-  if (cached !== undefined) return cached;
-
   const cfg = getConfig();
   let resolved = cfg.aisaApiKey;
   try {
@@ -87,7 +75,6 @@ export async function getAisaApiKey(pool: pg.Pool, workspaceId: string): Promise
   } catch {
     // ignore malformed DB credentials
   }
-  aisaKeyCache.set(workspaceId, resolved);
   return resolved;
 }
 
@@ -164,64 +151,51 @@ async function rawMcpToolCall(
  */
 export async function getAisaAccountStatus(apiKey: string, forceRefresh = false): Promise<AisaAccountStatus> {
   const cleanKey = apiKey.trim();
-  if (!cleanKey) {
-    return {
-      configured: false,
-      ok: false,
-      keyPrefix: '',
-      availableUsd: 0,
-      usedTodayUsd: 0,
-      used30dUsd: 0,
-      lowBalance: false,
-      error: '未配置 AISA_API_KEY',
-    };
-  }
+  const base: AisaAccountStatus = {
+    configured: Boolean(cleanKey), ok: false, mcpOk: false,
+    keyPrefix: cleanKey.length > 14 ? `…${cleanKey.slice(-4)}` : '',
+    availableUsd: 0, usedTodayUsd: null, used30dUsd: null, lowBalance: false,
+  };
+  if (!cleanKey) return { ...base, error: '未配置 AISA_API_KEY' };
 
-  const keyTag = cleanKey.slice(0, 12);
-  if (!forceRefresh && cachedAccountStatus && cachedAccountStatus.keyHash === keyTag && Date.now() - cachedAccountStatus.fetchedAt < 60_000) {
-    return cachedAccountStatus.status;
-  }
-
-  try {
-    const resp = await rawMcpToolCall(cleanKey, 'account', {}, 15_000);
-    const data = resp.json as {
-      ok?: boolean;
-      key?: { prefix?: string };
-      balance?: { available_usd?: number; account_usd?: number };
-      usage?: { today?: { charged_usd?: number }; last_30d?: { charged_usd?: number } };
-      errors?: Array<{ message?: string }>;
-    };
-
-    const availableUsd = Number(data?.balance?.available_usd ?? data?.balance?.account_usd ?? 0);
-    const status: AisaAccountStatus = {
-      configured: true,
-      ok: Boolean(data?.ok),
-      keyPrefix: data?.key?.prefix || `${cleanKey.slice(0, 10)}…`,
-      availableUsd: Number.isFinite(availableUsd) ? availableUsd : 0,
-      usedTodayUsd: Number(data?.usage?.today?.charged_usd || 0),
-      used30dUsd: Number(data?.usage?.last_30d?.charged_usd || 0),
-      lowBalance: Number.isFinite(availableUsd) && availableUsd < 0.5,
-      ...(data?.errors?.length ? { error: data.errors[0]?.message || '账户查询异常' } : {}),
-    };
-    if (status.ok && status.availableUsd < 0.005) {
-      markAisaInsufficientBalance(2 * 60_000, cleanKey);
-    } else if (status.ok && status.availableUsd >= 0.02) {
-      aisaInsufficientByKey.delete(keyScope(cleanKey));
+  const tag = keyScope(cleanKey);
+  const cached = accountCache.get(tag);
+  if (!forceRefresh && cached) return cached;
+  if (forceRefresh) accountCache.delete(tag);
+  const status = { ...base };
+  const mcp = await rawMcpToolCall(cleanKey, 'account', {}, 10_000).catch(() => null);
+  const data = mcp?.json as {
+    ok?: boolean;
+    balance?: { available_usd?: number; account_usd?: number };
+    usage?: { today?: { charged_usd?: number }; last_30d?: { charged_usd?: number } };
+  } | null;
+  const amount = data?.balance?.available_usd ?? data?.balance?.account_usd;
+  if (mcp?.status === 200 && data?.ok === true && typeof amount === 'number' && Number.isFinite(amount)) {
+    status.mcpOk = true;
+    status.availableUsd = amount;
+    status.usedTodayUsd = data.usage?.today?.charged_usd ?? null;
+    status.used30dUsd = data.usage?.last_30d?.charged_usd ?? null;
+  } else {
+    // MCP can fail independently. Only the official balance endpoint can confirm a rejected key here.
+    const res = await fetch('https://api.aisa.one/v1/credits/balance', {
+      headers: { Authorization: `Bearer ${cleanKey}` }, redirect: 'error', signal: AbortSignal.timeout(8000),
+    }).catch(() => null);
+    if (!res) return { ...base, error: 'AIsa 余额接口连接失败或超时，请稍后重试' };
+    if (res.status === 401) return { ...base, error: 'AIsa 拒绝了当前 Key，请检查是否完整或已撤销（401）' };
+    if (!res.ok) return { ...base, error: `AIsa 余额查询失败（HTTP ${res.status}），请稍后重试` };
+    const balance = await res.json().catch(() => null) as { available_balance_micros_usd?: number } | null;
+    const micros = balance?.available_balance_micros_usd;
+    if (typeof micros !== 'number' || !Number.isSafeInteger(micros)) {
+      return { ...base, error: 'AIsa 未返回有效的可用余额，请稍后重试' };
     }
-    cachedAccountStatus = { keyHash: keyTag, fetchedAt: Date.now(), status };
-    return status;
-  } catch (err) {
-    return {
-      configured: true,
-      ok: false,
-      keyPrefix: `${cleanKey.slice(0, 10)}…`,
-      availableUsd: 0,
-      usedTodayUsd: 0,
-      used30dUsd: 0,
-      lowBalance: false,
-      error: err instanceof Error ? err.message : '无法连接 AIsa 网关',
-    };
+    status.availableUsd = micros / 1_000_000;
   }
+  status.ok = true;
+  status.lowBalance = status.availableUsd < 0.5;
+  if (status.availableUsd < 0.005) markAisaInsufficientBalance(120_000, cleanKey);
+  else aisaInsufficientByKey.delete(tag);
+  accountCache.set(tag, status);
+  return status;
 }
 
 /**
@@ -246,7 +220,8 @@ export async function executeAisaTool<T = Record<string, unknown>>(
   }
 
   // Deduplicate & cache identical tool calls (positive & negative results) so repeated syncs never double-bill
-  const reqCacheKey = `${workspaceId}::${toolName}::${JSON.stringify(args)}`;
+  const keyTag = keyScope(cleanKey);
+  const reqCacheKey = `${workspaceId}::${keyTag}::${toolName}::${JSON.stringify(args)}`;
   if (!options.bypassCache) {
     const cached = aisaToolCache.get(reqCacheKey);
     if (cached) return { ...(cached as AisaToolCallResult<T>), chargedUsd: 0, fromCache: true };
@@ -255,14 +230,8 @@ export async function executeAisaTool<T = Record<string, unknown>>(
   }
 
   // Only short-circuit if we ALREADY have a fresh cached balance showing empty wallet (never block on extra /account RTT)
-  const keyTag = cleanKey.slice(0, 12);
-  if (
-    cachedAccountStatus &&
-    cachedAccountStatus.keyHash === keyTag &&
-    Date.now() - cachedAccountStatus.fetchedAt < 60_000 &&
-    cachedAccountStatus.status.ok &&
-    cachedAccountStatus.status.availableUsd < 0.002
-  ) {
+  const account = accountCache.get(keyTag);
+  if (account && account.availableUsd < 0.002) {
     markAisaInsufficientBalance(3 * 60_000, cleanKey);
     return { ok: false, data: null, chargedUsd: 0, estimatedUsd: 0, reason: 'INSUFFICIENT_BALANCE', error: 'AIsa 账户余额不足' };
   }
@@ -366,7 +335,7 @@ export async function executeAisaTool<T = Record<string, unknown>>(
         if (execResp.status === 402) {
           await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, 0);
           markAisaInsufficientBalance(5 * 60_000, cleanKey);
-          cachedAccountStatus = null;
+          accountCache.delete(keyTag);
           return { ok: false, data: null, chargedUsd: 0, estimatedUsd, reason: 'INSUFFICIENT_BALANCE' };
         }
 
@@ -415,7 +384,7 @@ export async function executeAisaTool<T = Record<string, unknown>>(
             /insufficient\s*(?:balance|funds|credit)|payment\s*required|balance\s*too\s*low/i.test(errMsg)
           ) {
             markAisaInsufficientBalance(5 * 60_000, cleanKey);
-            cachedAccountStatus = null;
+            accountCache.delete(keyTag);
             await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, 0);
             return { ok: false, data: null, chargedUsd: 0, estimatedUsd, reason: 'INSUFFICIENT_BALANCE', error: errMsg };
           }
@@ -443,10 +412,11 @@ export async function executeAisaTool<T = Record<string, unknown>>(
         }
 
         await reconcileReservedBudget(pool, workspaceId, connectorTypeForBudget, estimatedUsd, actualCharged);
-        if (actualCharged > 0 && cachedAccountStatus && cachedAccountStatus.keyHash === keyTag) {
-          cachedAccountStatus.status.availableUsd = Math.max(0, cachedAccountStatus.status.availableUsd - actualCharged);
-          cachedAccountStatus.status.usedTodayUsd += actualCharged;
-          cachedAccountStatus.status.lowBalance = cachedAccountStatus.status.availableUsd < 0.5;
+        const wallet = accountCache.get(keyTag);
+        if (actualCharged > 0 && wallet) {
+          wallet.availableUsd = Math.max(0, wallet.availableUsd - actualCharged);
+          if (wallet.usedTodayUsd !== null) wallet.usedTodayUsd += actualCharged;
+          wallet.lowBalance = wallet.availableUsd < 0.5;
         }
         const out: AisaToolCallResult<T> = { ok: true, data: payload, chargedUsd: actualCharged, estimatedUsd };
         if (!options.bypassCache) {
@@ -1008,7 +978,7 @@ export async function aisaGoogleWebSearch(
   query: string,
   limit = 10,
 ): Promise<AisaGoogleHit[]> {
-  if (!apiKey.trim() || isAisaInBalanceCooldown()) return [];
+  if (!apiKey.trim() || isAisaInBalanceCooldown(apiKey)) return [];
   const cleanQ = query.trim();
   if (!cleanQ) return [];
 

@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import { mapWithConcurrency } from '../lib/concurrency.ts';
+import { scanCandidates } from '../lib/discovery.ts';
 import {
   detectCategoriesFromText,
   detectGiantParent,
@@ -238,14 +238,13 @@ export function extractBrandFromNewsHeadline(rawTitle: string): { brandName: str
 async function ingestEmergingCandidates(
   pool: pg.Pool,
   workspaceId: string,
+  source: DiscoveredEmergingCandidate['discoverySource'],
   candidates: DiscoveredEmergingCandidate[],
   maxLeads: number,
-): Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const seenNames = new Set<string>();
   const seenDomains = new Set<string>();
-  const brandIds: string[] = [];
   const errors: string[] = [];
-  let qualified = 0;
   let excludedGiants = 0;
 
   const filteredCandidates: DiscoveredEmergingCandidate[] = [];
@@ -265,10 +264,12 @@ async function ingestEmergingCandidates(
     filteredCandidates.push(cand);
   }
 
-  await mapWithConcurrency(filteredCandidates.slice(0, maxLeads * 2), 4, async (cand) => {
-    if (brandIds.length >= maxLeads) return;
-    const normKey = normalizeCompanyName(cand.brandName);
-    try {
+  const preFiltered = excludedGiants;
+  const batch = await scanCandidates(pool, workspaceId, source,
+    filteredCandidates, maxLeads, errors,
+    cand => ({ key: `${cand.brandName}:${cand.sourceUrl}`, name: cand.brandName }),
+    async (cand) => {
+      const normKey = normalizeCompanyName(cand.brandName);
       let resolved: { domain: string; website: string; linkedinUrl: string; websiteVerified?: boolean };
       if (cand.directDomain) {
         const verdict = await verifyCandidateWebsite(cand.directDomain, cand.brandName);
@@ -279,8 +280,6 @@ async function ingestEmergingCandidates(
         // Avoid firing paid LinkedIn SERP calls during unverified discovery; LinkedIn is resolved later in People Waterfall
         resolved = await resolveEntityWebsiteAndLinkedin(cand.brandName, 'laundry cleaning');
       }
-
-      if (brandIds.length >= maxLeads) return;
 
       let domain = resolved.websiteVerified ? resolved.domain : '';
       if (domain) {
@@ -296,6 +295,7 @@ async function ingestEmergingCandidates(
       }
 
       let brandId = '';
+      let created = false;
       if (domain) {
         const probed = await probeStorefrontDomain(pool, workspaceId, domain, {
           discoverySource: cand.discoverySource,
@@ -306,7 +306,9 @@ async function ingestEmergingCandidates(
             excludedGiants++;
             return;
           }
+          if (probed.icpSegment === 'REJECTED') return;
           brandId = probed.brandId;
+          created = probed.created;
         } else if (!cand.directDomain) {
           // Resolved domain had no matching cleaning/adjacent storefront SKUs (e.g. generic word proofed.com); keep brand unlinked rather than misbinding
           domain = '';
@@ -329,6 +331,7 @@ async function ingestEmergingCandidates(
           return;
         }
         brandId = upserted.id;
+        created = upserted.created;
       }
 
       await upsertSignal(pool, workspaceId, brandId, {
@@ -344,22 +347,11 @@ async function ingestEmergingCandidates(
         dedupKey: `${cand.signalType.toLowerCase()}:${normKey}`,
       });
 
-      if (brandIds.length < maxLeads) {
-        brandIds.push(brandId);
-        qualified++;
-      }
-    } catch (e) {
-      errors.push(`${cand.brandName}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  });
+      return { id: brandId, created };
+    });
 
-  return {
-    discovered: candidates.length,
-    qualified,
-    excludedGiants,
-    brandIds,
-    errors,
-  };
+  batch.filtered += preFiltered;
+  return { ...batch, discovered: candidates.length, qualified: batch.brandIds.length, excludedGiants, errors };
 }
 
 /** Source 1: EWG Verified & Healthy Cleaning Consumer Brands via AIsa Web Search / SearXNG (never bypasses WAF). */
@@ -367,7 +359,7 @@ export async function runEwgCleaningSync(
   pool: pg.Pool,
   workspaceId: string,
   maxLeads = 14,
-): Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const queries = [
     '"EWG VERIFIED" ("laundry detergent" OR "laundry pods" OR "laundry sheets" OR "dishwasher") -site:ewg.org -site:amazon.com -site:walmart.com -site:target.com',
     'site:ewg.org/cleaners "VERIFIED" ("Laundry" OR "Dish")',
@@ -400,7 +392,7 @@ export async function runEwgCleaningSync(
     }
   }
 
-  const res = await ingestEmergingCandidates(pool, workspaceId, candidates, maxLeads);
+  const res = await ingestEmergingCandidates(pool, workspaceId, 'EWG_CLEANING_VERIFIED', candidates, maxLeads);
   return { ...res, errors: [...errors, ...res.errors] };
 }
 
@@ -409,7 +401,7 @@ export async function runFaireCrowdfundSync(
   pool: pg.Pool,
   workspaceId: string,
   maxLeads = 16,
-): Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const queries = [
     'site:faire.com/brand ("laundry pods" OR "laundry detergent")',
     'site:faire.com/brand ("laundry sheets" OR "detergent sheets")',
@@ -446,7 +438,7 @@ export async function runFaireCrowdfundSync(
     }
   }
 
-  const res = await ingestEmergingCandidates(pool, workspaceId, candidates, maxLeads);
+  const res = await ingestEmergingCandidates(pool, workspaceId, 'FAIRE_CROWDFUND_RADAR', candidates, maxLeads);
   return { ...res, errors: [...errors, ...res.errors] };
 }
 
@@ -455,7 +447,7 @@ export async function runCleaningNewsFundingSync(
   pool: pg.Pool,
   workspaceId: string,
   maxLeads = 12,
-): Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const feedQueries = [
     '("laundry pods" OR "laundry sheets" OR "laundry detergent" OR "dishwasher pods" OR "scent booster") ("raises" OR "funding" OR "seed round" OR "Series A" OR "expands")',
     '("cleaning brand" OR "refillable cleaning" OR "dishwasher tablets") ("raises" OR "Series A" OR "seed funding" OR "launches" "detergent" OR "laundry")',
@@ -468,7 +460,7 @@ export async function runCleaningNewsFundingSync(
     try {
       const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(fq)}&hl=en-US&gl=US&ceid=US:en`;
       const res = await safePublicFetch(rssUrl, { timeoutMs: 10_000, accept: 'application/rss+xml,application/xml,text/xml' });
-      if (res.status !== 200) continue;
+      if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
 
       const items = parseGoogleNewsRssItems(res.body);
       for (const item of items) {
@@ -493,6 +485,6 @@ export async function runCleaningNewsFundingSync(
     }
   }
 
-  const res = await ingestEmergingCandidates(pool, workspaceId, candidates, maxLeads);
+  const res = await ingestEmergingCandidates(pool, workspaceId, 'CLEANING_NEWS_FUNDING_RSS', candidates, maxLeads);
   return { ...res, errors: [...errors, ...res.errors] };
 }

@@ -549,7 +549,8 @@ export async function handleApiRequest(
         resolveDomains: body.resolve_domains !== false,
         peerFilter: body.peer_filter || '',
       });
-      const finalized = await finalizeBrandsPipeline(pool, wsId, ingested.affectedBrandIds, {
+      const finalized = await finalizeBrandsPipeline(pool, wsId, ingested.changedIds, {
+        createdIds: ingested.createdIds,
         enrichContacts: true,
         enrichCustoms: false,
         enrichAmazon: false,
@@ -1106,6 +1107,7 @@ export async function handleApiRequest(
         if (!target || target.id !== oppMergeMatch[1].toLowerCase()) throw new HttpError(409, '目标商机已变更');
 
         await client.query('UPDATE customs_shipments SET brand_id = $3 WHERE workspace_id = $1 AND brand_id = $2', [wsId, srcId, dstId]);
+        await client.query('UPDATE source_candidates SET brand_id = $3 WHERE workspace_id = $1 AND brand_id = $2', ids);
         await client.query('UPDATE commercial_signals SET brand_id = $3 WHERE workspace_id = $1 AND brand_id = $2', [wsId, srcId, dstId]);
 
         // Repoint dependent records before deleting duplicates (both FKs use SET NULL).
@@ -1253,8 +1255,7 @@ export async function handleApiRequest(
       const runs = runsRes.rows;
       const ws = wsRes.rows[0];
 
-      const aisaWallet = await getAisaAccountStatus(aisaKey);
-      const aisaActive = Boolean(aisaKey);
+      const aisaWallet = await getAisaAccountStatus(aisaKey, url.searchParams.get('refresh_wallet') === 'true');
       const aisaSupportedTypes = new Set([
         'DATAFORSEO_AMAZON',
         'FULLENRICH_WATERFALL',
@@ -1274,7 +1275,7 @@ export async function handleApiRequest(
         {
           connectors: connectors.map((c) => {
             const isAisaChannel = aisaSupportedTypes.has(c.connector_type);
-            const viaAisa = aisaActive && isAisaChannel;
+            const viaAisa = isAisaChannel && (c.connector_type === 'DATAFORSEO_AMAZON' ? aisaWallet.ok : aisaWallet.mcpOk);
             const hasNonAisaKey = !isAisaChannel && Boolean(c.has_saved_credentials || envMap[c.connector_type]);
             return {
               ...c,
@@ -1291,6 +1292,7 @@ export async function handleApiRequest(
           aisa_wallet: {
             configured: aisaWallet.configured,
             ok: aisaWallet.ok,
+            mcp_ok: aisaWallet.mcpOk,
             key_prefix: aisaWallet.keyPrefix,
             available_usd: aisaWallet.availableUsd,
             used_today_usd: aisaWallet.usedTodayUsd,
@@ -1410,6 +1412,15 @@ export async function handleApiRequest(
         assertOwnerRole(actor);
       }
 
+      if (connectorType === 'DATAFORSEO_AMAZON' && body.credentials) {
+        const { api_key, apiKey, aisa_api_key, aisaApiKey, base_url, baseUrl } = body.credentials;
+        const key = (api_key || apiKey || aisa_api_key || aisaApiKey || '').trim().replace(/^Bearer\s+/i, '');
+        if (!key || /\s|…|\.\.\./.test(key)) throw new HttpError(422, '请输入完整的 AIsa Key，不要粘贴脱敏值');
+        const wallet = await getAisaAccountStatus(key, true);
+        if (!wallet.ok) throw new HttpError(422, `${wallet.error}，原配置未变更`);
+        body.credentials = { api_key: key, base_url: base_url || baseUrl || '' };
+      }
+
       if (body.monthly_api_budget_usd !== undefined) {
         const b = Math.max(0, Math.min(5000, Number(body.monthly_api_budget_usd) || 0));
         await pool.query('UPDATE workspaces SET monthly_api_budget_usd = $2 WHERE id = $1', [wsId, b]);
@@ -1430,7 +1441,8 @@ export async function handleApiRequest(
         fields.push(`credentials_enc = $${vals.length}`);
       }
 
-      await pool.query(`UPDATE source_connectors SET ${fields.join(', ')} WHERE workspace_id = $1 AND connector_type = $2`, vals);
+      const changed = await pool.query(`UPDATE source_connectors SET ${fields.join(', ')} WHERE workspace_id = $1 AND connector_type = $2`, vals);
+      if (!changed.rowCount) throw new HttpError(404, '未找到要更新的数据源');
       if (connectorType === 'DATAFORSEO_AMAZON') {
         await syncSearchRuntimeFromWorkspace(pool, wsId);
       }

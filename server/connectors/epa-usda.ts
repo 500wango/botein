@@ -1,6 +1,6 @@
 import type pg from 'pg';
+import { scanCandidates } from '../lib/discovery.ts';
 import type { ProductCategory } from '../config.ts';
-import { mapWithConcurrency } from '../lib/concurrency.ts';
 import {
   detectCategoriesFromText,
   detectGiantParent,
@@ -8,7 +8,6 @@ import {
   detectSelfManufacturer,
   detectWholesaleBuyerEntity,
   isGarbageOrGenericBrandName,
-  normalizeCompanyName,
   upsertBrandEntity,
   upsertSignal,
   upsertSku,
@@ -72,7 +71,7 @@ export async function runEpaRegistrySync(
   pool: pg.Pool,
   workspaceId: string,
   maxPartnersToEnrich = 25,
-): Promise<{ totalPartnersParsed: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const errors: string[] = [];
   const [res, usdaRows] = await Promise.all([
     safePublicFetch('https://www.epa.gov/saferchoice/products', {
@@ -113,31 +112,16 @@ export async function runEpaRegistrySync(
     byPartner.get(partner)!.push(row);
   }
 
-  let qualified = 0;
-  let excludedGiants = 0;
-  const brandIds: string[] = [];
-
-  const existingPartners = new Set(
-    (
-      await pool.query<{ canonical_name: string }>(
-        "SELECT canonical_name FROM brands WHERE workspace_id = $1 AND 'EPA_USDA_REGISTRY' = ANY(discovery_sources)",
-        [workspaceId],
-      )
-    ).rows.map((r) => normalizeCompanyName(r.canonical_name)),
-  );
-
-  // Prioritize unsynced retail grocers & household pod/liquid brands
-  const pendingPartners = [...byPartner.entries()]
-    .filter(([name]) => !existingPartners.has(normalizeCompanyName(name)))
+  const partners = [...byPartner.entries()]
     .sort((a, b) => {
       const aBiz = detectWholesaleBuyerEntity(a[0]).isBuyer ? 1 : 0;
       const bBiz = detectWholesaleBuyerEntity(b[0]).isBuyer ? 1 : 0;
       return bBiz - aBiz;
     });
-  const batch = (pendingPartners.length ? pendingPartners : [...byPartner.entries()]).slice(0, maxPartnersToEnrich);
-
-  await mapWithConcurrency(batch, 4, async ([partnerName, items]) => {
-    try {
+  let excludedGiants = 0;
+  const batch = await scanCandidates(pool, workspaceId, 'EPA_USDA_REGISTRY', partners, maxPartnersToEnrich, errors,
+    ([name, items]) => ({ key: name, name, evidence: items.map(i => JSON.stringify([i.Id, i.Name, i.sectorType, i.UPCs, i.PartnerSince])).sort() }),
+    async ([partnerName, items]) => {
       const giant = detectGiantParent(partnerName);
       const selfMfg = detectSelfManufacturer(partnerName);
       const industrial = detectIndustrialCleaningEntity(partnerName, items.map((x) => `${x.Name} ${x.sectorType}`).join(' '));
@@ -171,15 +155,11 @@ export async function runEpaRegistrySync(
 
       let probed = null;
       if (links.domain) {
-        try {
-          probed = await probeStorefrontDomain(pool, workspaceId, links.domain, {
-            discoverySource: 'EPA_USDA_REGISTRY',
-            hintBrandName: partnerName,
-            icpSegmentHint: isDistributorBuyer ? 'B_DISTRIBUTOR' : undefined,
-          });
-        } catch {
-          // domain probe optional
-        }
+        probed = await probeStorefrontDomain(pool, workspaceId, links.domain, {
+          discoverySource: 'EPA_USDA_REGISTRY',
+          hintBrandName: partnerName,
+          icpSegmentHint: isDistributorBuyer ? 'B_DISTRIBUTOR' : undefined,
+        });
       }
       if (probed?.excludedGiant) {
         excludedGiants++;
@@ -192,25 +172,25 @@ export async function runEpaRegistrySync(
           ? 'A1_NATIVE'
           : 'A2_ADJACENT';
 
-      const brandId = probed?.brandId
-        ? probed.brandId
-        : (
-            await upsertBrandEntity(pool, workspaceId, {
-              canonicalName: partnerName,
-              domain: links.domain,
-              website: links.website,
-              linkedinUrl: links.linkedinUrl,
-              icpSegment: targetSegment,
-              categories,
-              discoverySource: 'EPA_USDA_REGISTRY',
-              metadata: {
-                epa_certified_count: items.length,
-                epa_partner_since: items[0]?.PartnerSince || '',
-                epa_sector: 'Home',
-                buyer_kind: wholesaleCls.buyerKind || '',
-              },
-            })
-          ).id;
+      const brand = probed
+        ? { id: probed.brandId, created: probed.created, icpSegment: probed.icpSegment }
+        : await upsertBrandEntity(pool, workspaceId, {
+          canonicalName: partnerName,
+          domain: links.domain,
+          website: links.website,
+          linkedinUrl: links.linkedinUrl,
+          icpSegment: targetSegment,
+          categories,
+          discoverySource: 'EPA_USDA_REGISTRY',
+          metadata: {
+            epa_certified_count: items.length,
+            epa_partner_since: items[0]?.PartnerSince || '',
+            epa_sector: 'Home',
+            buyer_kind: wholesaleCls.buyerKind || '',
+          },
+        });
+      if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(brand.icpSegment)) return;
+      const brandId = brand.id;
 
       if (targetSegment === 'B_DISTRIBUTOR' && probed?.brandId) {
         await pool.query(
@@ -248,6 +228,7 @@ export async function runEpaRegistrySync(
       }));
 
       await upsertSignal(pool, workspaceId, brandId, {
+        snapshot: true,
         signalType: isDistributorBuyer ? 'EPA_COMMERCIAL_BUYER' : hasPodOrPac ? 'EPA_CERTIFIED' : 'ADJACENT_EXPANSION',
         trustTier: 'STRUCTURED_FACT',
         severityScore: isDistributorBuyer ? 22 : hasPodOrPac ? 18 : 20,
@@ -264,18 +245,8 @@ export async function runEpaRegistrySync(
         dedupKey: `epa:${partnerName}`,
       });
 
-      qualified++;
-      brandIds.push(brandId);
-    } catch (e) {
-      errors.push(`${partnerName}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  });
+      return brand;
+    });
 
-  return {
-    totalPartnersParsed: byPartner.size,
-    qualified,
-    excludedGiants,
-    brandIds,
-    errors,
-  };
+  return { ...batch, totalPartnersParsed: byPartner.size, qualified: batch.brandIds.length, excludedGiants, errors };
 }

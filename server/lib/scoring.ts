@@ -503,16 +503,18 @@ export async function recalculateBrandOpportunity(
 
   let targetStatus = 'READY_FOR_BATTLE';
   const nonReachScore = icpScore + supplyScore + timingScore;
-  const hasVerifiedEntityAnchor = Boolean(brand.normalized_domain || brand.amazon_store_url || shipments.length > 0);
-  if (brand.icp_segment === 'BELOW_MOQ' || isBrandedReseller || inProhibitedMarket) {
+  const hasVerifiedEntityAnchor = Boolean(
+    (brand.normalized_domain && brand.metadata?.website_verified !== false) ||
+    (brand.amazon_store_url && skus.some(s => s.channel === 'AMAZON')) ||
+    shipments.length || hasContractPo,
+  );
+  if (!hasVerifiedEntityAnchor || brand.icp_segment === 'BELOW_MOQ' || isBrandedReseller || inProhibitedMarket) {
     targetStatus = 'WATCHLIST';
-  } else if (!hasVerifiedEntityAnchor && nonReachScore >= 46) {
-    targetStatus = 'HIGH_FIT_NEEDS_CONTACT';
   } else if (reachScore < 10 && nonReachScore >= 46) {
     targetStatus = 'HIGH_FIT_NEEDS_CONTACT';
   } else if (reachScore >= 10 && reachScore < 15 && totalScore < 65 && nonReachScore >= 46) {
     targetStatus = 'HIGH_FIT_NEEDS_CONTACT';
-  } else if (totalScore < 65 || reachScore < 10 || !hasVerifiedEntityAnchor) {
+  } else if (totalScore < 65 || reachScore < 10) {
     targetStatus = 'WATCHLIST';
   }
 

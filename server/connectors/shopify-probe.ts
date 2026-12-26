@@ -1,6 +1,7 @@
 import type pg from 'pg';
 import type { ProductCategory } from '../config.ts';
 import {
+  BrandIdentityConflict,
   classifyEmailAddress,
   clusterReviewDefects,
   detectAdjacentHomeScentSignal,
@@ -10,6 +11,7 @@ import {
   inferCountryFromCcTld,
   inferMarketCountry,
   isNonBrandDirectoryHost,
+  normalizeCompanyName,
   normalizeDomain,
   parsePackCountAndUnitPrice,
   type ReviewItem,
@@ -19,7 +21,7 @@ import {
   upsertSku,
 } from '../lib/entity-gate.ts';
 import { detectBlockedOrThinHtml, isBrowserFetchEnabled, safeBrowserRender } from '../lib/browser-fetch.ts';
-import { mapWithConcurrency } from '../lib/concurrency.ts';
+import { scanCandidates } from '../lib/discovery.ts';
 import { auditStoredCompanyLinkedinUrl } from '../lib/entity-resolver.ts';
 import { extractHtmlMetadata, htmlToText, safePublicFetch, searchSearxng, type HtmlMetadata } from '../lib/ssrf.ts';
 
@@ -41,6 +43,7 @@ interface ShopifyProduct {
 
 export interface ProbeStorefrontOutcome {
   brandId: string;
+  created: boolean;
   domain: string;
   brandName: string;
   icpSegment: string;
@@ -378,6 +381,36 @@ export async function probeStorefrontDomain(
   const domain = normalizeDomain(rawUrlOrDomain);
   if (!domain || isNonBrandDirectoryHost(domain)) return null;
 
+  // A second source can add evidence to a verified storefront without probing its catalogue again.
+  if (options.discoverySource && options.discoverySource !== 'INSTANT_DEEP_DIVE') {
+    const { rows: [known] } = await pool.query<{
+      id: string; canonical_name: string; aliases: string[]; icp_segment: string; excluded: boolean; audited: string;
+    }>(
+      `SELECT b.id, b.canonical_name, b.aliases, b.icp_segment,
+              b.icp_segment IN ('REJECTED','SELF_MANUFACTURER','EXCLUDED_GIANT') OR o.status = 'DISQUALIFIED' AS excluded,
+              CASE WHEN b.metadata->>'website_verified' = 'true' AND b.metadata ? 'total_storefront_skus'
+                   THEN b.metadata->>'factory_audited_at' END AS audited
+       FROM brands b LEFT JOIN opportunities o ON o.brand_id = b.id AND o.workspace_id = b.workspace_id
+       WHERE b.workspace_id = $1 AND b.normalized_domain = $2`, [workspaceId, domain],
+    );
+    if (known) {
+      const hint = normalizeCompanyName(options.hintBrandName);
+      if (hint && ![known.canonical_name, ...known.aliases].some(n => normalizeCompanyName(n) === hint)) {
+        throw new BrandIdentityConflict(`官网 ${domain} 已归属其他品牌，暂不绑定`);
+      }
+      if (known.excluded || Date.now() - Date.parse(known.audited) < 7 * 86_400_000) {
+        if (!known.excluded) await pool.query(
+          `UPDATE brands SET discovery_sources = array_append(discovery_sources, $2)
+           WHERE id = $1 AND NOT ($2 = ANY(discovery_sources))`, [known.id, options.discoverySource],
+        );
+        return {
+          brandId: known.id, created: false, domain, brandName: known.canonical_name, icpSegment: known.icp_segment,
+          excludedGiant: Boolean(known.excluded), skusUpserted: 0, signalsUpserted: 0, contactsFound: 0,
+        };
+      }
+    }
+  }
+
   const baseOrigin = `https://${domain}`;
   let platform: 'SHOPIFY' | 'WOOCOMMERCE' | 'CUSTOM' = 'CUSTOM';
   let products: ShopifyProduct[] = [];
@@ -543,6 +576,7 @@ export async function probeStorefrontDomain(
     });
     return {
       brandId: blocked.id,
+      created: blocked.created,
       domain,
       brandName: blocked.canonicalName,
       icpSegment: blocked.icpSegment,
@@ -620,6 +654,7 @@ export async function probeStorefrontDomain(
     });
     return {
       brandId: blocked.id,
+      created: blocked.created,
       domain,
       brandName: blocked.canonicalName,
       icpSegment: blocked.icpSegment,
@@ -704,6 +739,10 @@ export async function probeStorefrontDomain(
         raw: { product_type: prod.product_type, currency: storeCurrency, raw_min_price: rawMinPrice, variants: variants.slice(0, 5), platform },
       });
     }
+  }
+
+  if (!products.length && !homepageText && options.discoverySource === 'SHOPIFY_STOREFRONT_PROBE') {
+    throw new Error(`官网或商品目录不可用 (HTTP ${homeStatus})`);
   }
 
   // Fallback check on homepage/ld+json only if `/products.json` & WooCommerce returned no structured catalog
@@ -944,6 +983,7 @@ export async function probeStorefrontDomain(
 
   return {
     brandId: brand.id,
+    created: brand.created,
     domain,
     brandName: brand.canonicalName,
     icpSegment: brand.icpSegment,
@@ -978,7 +1018,7 @@ export async function runShopifyDiscoveryRadar(
   pool: pg.Pool,
   workspaceId: string,
   maxDomains = 14,
-): Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const queryPool = [
     'inurl:/products/ "laundry pods" -site:amazon.com -site:walmart.com -site:target.com',
     'inurl:/products/ ("dishwasher pods" OR "dishwasher tablets") -site:amazon.com -site:walmart.com',
@@ -1005,9 +1045,7 @@ export async function runShopifyDiscoveryRadar(
       )
     ).rows.map((r) => r.normalized_domain || ''),
   );
-  for (const seed of INDEPENDENT_D2C_SEEDS) {
-    if (!existingDoms.has(seed)) candidateDomains.add(seed);
-  }
+  for (const seed of INDEPENDENT_D2C_SEEDS) candidateDomains.add(seed);
 
   // 2. Expand with SearXNG discovery hits filtered strictly for relevant product pages
   for (const q of queries) {
@@ -1017,7 +1055,7 @@ export async function runShopifyDiscoveryRadar(
         const hay = `${hit.title} ${hit.content}`.toLowerCase();
         if (!/(laundry|detergent|dishwasher|scent\s*booster|pods?|pacs?|sheets?)/i.test(hay)) continue;
         const dom = normalizeDomain(hit.url);
-        if (dom && !isNonBrandDirectoryHost(dom) && !existingDoms.has(dom)) {
+        if (dom && !isNonBrandDirectoryHost(dom)) {
           candidateDomains.add(dom);
         }
       }
@@ -1026,31 +1064,18 @@ export async function runShopifyDiscoveryRadar(
     }
   }
 
-  if (candidateDomains.size === 0) {
-    for (const seed of INDEPENDENT_D2C_SEEDS) candidateDomains.add(seed);
-  }
-
-  let discovered = 0;
-  let qualified = 0;
+  const pending = [...candidateDomains].filter(dom => !existingDoms.has(dom));
   let excludedGiants = 0;
-  const brandIds: string[] = [];
-
-  const targetDomains = [...candidateDomains].slice(0, maxDomains);
-  await mapWithConcurrency(targetDomains, 4, async (dom) => {
-    try {
+  const batch = await scanCandidates(pool, workspaceId, 'SHOPIFY_STOREFRONT_PROBE', pending, maxDomains, errors,
+    dom => ({ key: dom, name: dom }), async dom => {
       const outcome = await probeStorefrontDomain(pool, workspaceId, dom, { discoverySource: 'SHOPIFY_STOREFRONT_PROBE' });
       if (!outcome) return;
-      discovered++;
-      if (outcome.excludedGiant) {
+      if (outcome.excludedGiant || outcome.icpSegment === 'REJECTED') {
         excludedGiants++;
-      } else {
-        qualified++;
-        brandIds.push(outcome.brandId);
+        return;
       }
-    } catch (e) {
-      errors.push(`${dom}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  });
-
-  return { discovered, qualified, excludedGiants, brandIds, errors };
+      return { id: outcome.brandId, created: outcome.created };
+    });
+  batch.skipped += candidateDomains.size - pending.length;
+  return { ...batch, discovered: candidateDomains.size, qualified: batch.brandIds.length, excludedGiants, errors };
 }

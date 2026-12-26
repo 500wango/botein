@@ -218,16 +218,23 @@ function formatRunStatusZh(status: string): { label: string; cls: string } {
 function formatMetricsZh(metrics: Record<string, unknown> | null | undefined, errorMessage?: string): string {
   if (!metrics || typeof metrics !== 'object') return errorMessage || '—';
   const parts: string[] = [];
-  if (typeof metrics.discovered === 'number') parts.push(`发现 ${metrics.discovered} 家`);
-  if (typeof metrics.qualified === 'number') parts.push(`合格 ${metrics.qualified} 家`);
-  if (typeof metrics.excluded_giants === 'number' && metrics.excluded_giants > 0) parts.push(`拦截巨头 ${metrics.excluded_giants}`);
+  if (typeof metrics.skipped === 'number' && typeof metrics.new_brands === 'number') {
+    parts.push(`新增品牌 ${metrics.new_brands} 家`, `其中达标 ${metrics.new_qualified} 家`, `更新 ${metrics.updated_brands} 家`);
+    parts.push(`跳过重复 ${metrics.skipped} 条`, `过滤 ${metrics.filtered} 条`);
+    if (metrics.deferred) parts.push(`待处理 ${metrics.deferred} 条`);
+    if (metrics.failed) parts.push(`处理失败 ${metrics.failed} 条`);
+  } else {
+    if (typeof metrics.discovered === 'number') parts.push(`发现 ${metrics.discovered} 家`);
+    if (typeof metrics.qualified === 'number') parts.push(`合格 ${metrics.qualified} 家`);
+    if (typeof metrics.excluded_giants === 'number' && metrics.excluded_giants > 0) parts.push(`拦截巨头 ${metrics.excluded_giants}`);
+  }
   if (typeof metrics.targeted_brands === 'number') parts.push(`处理 ${metrics.targeted_brands} 家`);
   if (typeof metrics.contacts_enriched === 'number') parts.push(`补齐联系人 ${metrics.contacts_enriched} 家`);
   if (typeof metrics.deliverable_emails === 'number' && metrics.deliverable_emails > 0) parts.push(`有效邮箱 ${metrics.deliverable_emails}`);
   if (typeof metrics.checked === 'number') parts.push(`核验 ${metrics.checked} 条`);
   if (typeof metrics.deliverable === 'number') parts.push(`绿标 ${metrics.deliverable} 条`);
   if (typeof metrics.readyForBattle === 'number' && metrics.readyForBattle > 0) parts.push(`可建联 +${metrics.readyForBattle}`);
-  if (parts.length === 0 && errorMessage) return errorMessage;
+  if (errorMessage) parts.push(errorMessage);
   return parts.length > 0 ? parts.join(' · ') : '同步已完成';
 }
 
@@ -252,6 +259,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
     cachedHub?.aisa_wallet || {
       configured: false,
       ok: false,
+      mcp_ok: false,
       key_prefix: '',
       available_usd: 0,
       used_today_usd: 0,
@@ -264,6 +272,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
 
   const [syncingType, setSyncingType] = useState('');
   const [editingCredsFor, setEditingCredsFor] = useState('');
+  const [savingKey, setSavingKey] = useState(false);
   const [credForm, setCredForm] = useState<{ api_key: string; base_url: string }>({
     api_key: '',
     base_url: 'https://api.aisa.one/apis/v1/dataforseo',
@@ -307,7 +316,9 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
   const [strictRawBand, setStrictRawBand] = useState(false);
   const [savingMarkets, setSavingMarkets] = useState(false);
 
-  const load = useCallback(async (force = false) => {
+  const walletRevision = useRef(0);
+  const load = useCallback(async (force = false, refreshWallet = false) => {
+    const revision = walletRevision.current;
     if (force) setRefreshingHub(true);
     try {
       const merged = await fetchCached<SourceHubCacheData>(
@@ -319,7 +330,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
               runs: SyncRunView[];
               budget: { monthly_limit_usd: number; spent_this_month_usd: number };
               aisa_wallet?: AisaWalletStatus;
-            }>('/sources'),
+            }>(refreshWallet ? '/sources?refresh_wallet=true' : '/sources'),
             api<{ supported_markets: string[]; markets: MarketConfigView[] }>('/markets'),
           ]);
           return {
@@ -330,6 +341,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
         },
         { force, staleTimeMs: 12_000 },
       );
+      if (revision !== walletRevision.current) return;
       setConnectors(merged.connectors);
       setRuns(merged.runs);
       setBudget(merged.budget);
@@ -408,6 +420,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
       onToast('请先输入 API Key', true);
       return;
     }
+    setSavingKey(true);
     try {
       const credentials =
         connectorType === 'DATAFORSEO_AMAZON'
@@ -422,10 +435,14 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
       });
       setEditingCredsFor('');
       setCredForm({ api_key: '', base_url: 'https://api.aisa.one/apis/v1/dataforseo' });
-      await load();
-      onToast(`「${getConnectorLabel(connectorType)}」Key 已加密保存并启用`);
+      walletRevision.current++;
+      invalidateCache('source-hub');
+      await load(true);
+      onToast('AIsa Key 已验证并加密保存');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存凭据失败', true);
+    } finally {
+      setSavingKey(false);
     }
   }
 
@@ -619,7 +636,11 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
     return map;
   }, [connectors]);
 
-  const aisaReadyWithFunds = aisaWallet.configured && aisaWallet.ok && !aisaWallet.low_balance;
+  const aisaReadyWithFunds = aisaWallet.ok && aisaWallet.mcp_ok && !aisaWallet.low_balance;
+  const walletLabel = !aisaWallet.configured ? '未配置' : !aisaWallet.ok ? '查询异常'
+    : aisaWallet.low_balance ? '余额偏低' : !aisaWallet.mcp_ok ? '钱包已验证' : '余额充足';
+  const toolLabel = !aisaWallet.ok ? walletLabel : !aisaWallet.mcp_ok ? 'MCP 待确认'
+    : aisaWallet.low_balance ? '余额偏低' : '已连接';
   const enabledBrandSources = [...byGroup.BRAND_SHELF, ...byGroup.BRAND_SIGNAL, ...byGroup.BRAND_COMPLIANCE].filter(
     (c) => c.enabled,
   ).length;
@@ -757,7 +778,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
               />
             )}
             <div className="row">
-              <button type="button" onClick={() => handleSaveCredentials(c.connector_type)} className="btn-ink btn-xs">
+              <button type="button" disabled={savingKey} onClick={() => handleSaveCredentials(c.connector_type)} className="btn-ink btn-xs">
                 加密保存并启用
               </button>
               <button type="button" onClick={() => setEditingCredsFor('')} className="btn-outline btn-xs">
@@ -806,7 +827,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
               type="button"
               onClick={() => {
                 invalidateCache('source-hub');
-                void load(true);
+                void load(true, true);
               }}
               disabled={refreshingHub}
               className="btn-outline btn-sm"
@@ -859,28 +880,20 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
           <div className="overview-stat">
             <div className="stat-label">
               <span>AIsa 主钱包（优先）</span>
-              <span className={`tag ${aisaReadyWithFunds ? 'tag-pine' : aisaWallet.configured && aisaWallet.low_balance ? 'tag-vermilion' : 'tag-ochre'}`}>
-                {aisaReadyWithFunds
-                  ? '余额充足'
-                  : aisaWallet.configured && aisaWallet.low_balance
-                    ? '余额见底'
-                    : aisaWallet.configured
-                      ? '已配置'
-                      : '未配置'}
-              </span>
+              <span className={`tag ${aisaReadyWithFunds ? 'tag-pine' : 'tag-ochre'}`}>{walletLabel}</span>
             </div>
             <div className="stat-value">
-              {aisaWallet.configured && aisaWallet.ok ? `$${aisaWallet.available_usd.toFixed(2)}` : '未连接'}
-              {aisaWallet.configured && aisaWallet.ok && (
+              {aisaWallet.ok ? `$${aisaWallet.available_usd.toFixed(2)}` : '未连接'}
+              {aisaWallet.ok && typeof aisaWallet.used_30d_usd === 'number' && (
                 <small style={{ marginLeft: 6 }}>近 30 天已用 ${aisaWallet.used_30d_usd.toFixed(2)}</small>
               )}
             </div>
             <p className="stat-desc">
-              {aisaReadyWithFunds
-                ? '找邮箱 / 验邮 / 海关提单 / Amazon 优先走 AIsa 按次扣费。'
-                : aisaWallet.configured && aisaWallet.low_balance
-                  ? '余额不足，充值 $10–$20 后自动接管付费链路。'
-                  : '填入 AISA_API_KEY，一把 Key 免月费跑通全链路。'}
+              {!aisaWallet.configured ? '填入 AIsa Key 以连接钱包。'
+                : !aisaWallet.ok ? '余额未知，请查看下方的校验信息。'
+                : !aisaWallet.mcp_ok ? '余额接口正常，MCP 工具连接尚未确认。'
+                : aisaWallet.low_balance ? '可用余额低于 $0.50，请核对钱包和 Key 限额。'
+                : '找邮箱 / 验邮 / 海关提单 / Amazon 优先走 AIsa 按次扣费。'}
             </p>
           </div>
 
@@ -916,7 +929,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
               id: 'contacts' as HubSection,
               label: '找决策人 & 验邮箱',
               icon: UsersThree,
-              badge: aisaReadyWithFunds ? 'AIsa 优先' : aisaWallet.low_balance ? '待充值' : '免费底座',
+              badge: aisaReadyWithFunds ? 'AIsa 优先' : aisaWallet.configured ? toolLabel : '免费底座',
             },
             {
               id: 'brands' as HubSection,
@@ -1000,10 +1013,11 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
                     <div className="row">
                       <button
                         type="button"
+                        disabled={savingKey}
                         onClick={() => handleSaveCredentials('DATAFORSEO_AMAZON')}
                         className="btn-ink btn-xs"
                       >
-                        加密保存并激活 AIsa 全链路
+                        {savingKey ? '正在校验…' : '验证并加密保存'}
                       </button>
                       <button type="button" onClick={() => setEditingCredsFor('')} className="btn-outline btn-xs">
                         取消
@@ -1012,17 +1026,11 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
                   </div>
                 )}
 
-                {aisaWallet.configured && (!aisaWallet.ok || aisaWallet.low_balance) && (
+                {aisaWallet.configured && !aisaReadyWithFunds && (
                   <div className="alert alert-vermilion">
-                    {!aisaWallet.ok ? (
-                      <>
-                        当前 AIsa Key 校验异常：{aisaWallet.error || '请检查是否填写完整有效的 sk-aisa-... 密钥'}。更换有效 Key 后自动激活全链路。
-                      </>
-                    ) : (
-                      <>
-                        当前 AIsa 钱包余额仅 <strong>${aisaWallet.available_usd.toFixed(4)}</strong>（几乎见底）。去 <strong>aisa.one</strong> 充值后无需改任何配置，系统会自动恢复全部按次通道；未充值前仅运行免费底座。
-                      </>
-                    )}
+                    {!aisaWallet.ok ? aisaWallet.error || '钱包查询异常，请稍后刷新。'
+                      : !aisaWallet.mcp_ok ? 'AIsa Key 已通过官方余额接口验证，MCP 账户查询未成功。请稍后刷新，暂未确认付费工具可用。'
+                      : `可用余额为 $${aisaWallet.available_usd.toFixed(4)}，请核对钱包余额和 Key 限额。`}
                   </div>
                 )}
 
@@ -1056,7 +1064,7 @@ export function SourceHub({ onToast, onDataUpdated }: SourceHubProps) {
                     <div key={item.api} className={`aisa-cell${aisaReadyWithFunds ? ' active' : ''}`}>
                       <div className="aisa-cell-top">
                         <span>{item.title}</span>
-                        <span>{aisaReadyWithFunds ? '已激活' : aisaWallet.configured && !aisaWallet.ok ? 'Key 无效' : '待充值'}</span>
+                        <span>{toolLabel}</span>
                       </div>
                       <div className="aisa-price">{item.price}</div>
                       <p>{item.desc}</p>

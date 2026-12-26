@@ -31,6 +31,7 @@ import {
 import { discoverExternalPrSocialContacts, lookupSecFormDForBrand } from '../connectors/sec-edgar.ts';
 import { isBrowserFetchEnabled } from '../lib/browser-fetch.ts';
 import { mapWithConcurrency } from '../lib/concurrency.ts';
+import type { DiscoveryBatch } from '../lib/discovery.ts';
 import { cleanDisplayBrandName, normalizeDomain, upsertBrandEntity } from '../lib/entity-gate.ts';
 import {
   auditBrandWebsiteAndFactory,
@@ -249,16 +250,21 @@ export async function finalizeBrandsPipeline(
   workspaceId: string,
   brandIds: string[],
   options: {
+    createdIds?: string[];
     enrichContacts?: boolean;
     enrichCustoms?: boolean;
     enrichAmazon?: boolean;
     enrichPublicPain?: boolean;
     forceAudit?: boolean;
   } = {},
-): Promise<{ processed: number; readyForBattle: number }> {
+) {
   const { runtimeConfig } = await syncSearchRuntimeFromWorkspace(pool, workspaceId);
   return runWithSearchRuntime(runtimeConfig, async () => {
     const uniqueIds = [...new Set(brandIds)];
+    const created = new Set(options.createdIds);
+    let added = 0;
+    let updated = 0;
+    let qualified = 0;
     let readyForBattle = 0;
 
     await mapWithConcurrency(uniqueIds, 4, async (brandId) => {
@@ -267,16 +273,24 @@ export async function finalizeBrandsPipeline(
         canonical_name: string;
         normalized_domain: string | null;
         aliases: string[];
+        status: string | null;
         icp_segment: string;
         hq_country: string;
         estimated_headcount: number | null;
         metadata: Record<string, unknown> | null;
       }>(
-        'SELECT id, canonical_name, normalized_domain, aliases, icp_segment, hq_country, estimated_headcount, metadata FROM brands WHERE id = $1 AND workspace_id = $2',
+        `SELECT b.id, b.canonical_name, b.normalized_domain, b.aliases, b.icp_segment, b.hq_country,
+                b.estimated_headcount, b.metadata, o.status
+         FROM brands b LEFT JOIN opportunities o ON o.workspace_id = b.workspace_id AND o.brand_id = b.id
+         WHERE b.id = $1 AND b.workspace_id = $2`,
         [brandId, workspaceId],
       );
       const brand = bRes.rows[0];
-      if (!brand) return;
+      if (!brand || brand.status === 'DISQUALIFIED') return;
+      if (brand.status === 'WON' || brand.status === 'LOST') {
+        updated++;
+        return;
+      }
 
       if (brand.icp_segment === 'EXCLUDED_GIANT' || brand.icp_segment === 'SELF_MANUFACTURER' || brand.icp_segment === 'REJECTED') {
         await recalculateBrandOpportunity(pool, workspaceId, brand.id);
@@ -286,7 +300,7 @@ export async function finalizeBrandsPipeline(
       // Mandatory dual verification gate: official website authenticity + own-factory / giant ownership audit
       const audit = await auditAndPersistBrandWebsiteAndFactory(pool, workspaceId, brand, {
         forceAudit: options.forceAudit,
-      }).catch(() => null);
+      });
       if (audit) {
         brand.normalized_domain = audit.domain || null;
         if (audit.factoryStatus === 'SELF_MANUFACTURER' || audit.factoryStatus === 'EXCLUDED_GIANT') {
@@ -294,43 +308,55 @@ export async function finalizeBrandsPipeline(
         }
       }
 
-      const displayBrand = cleanDisplayBrandName(brand.canonical_name, brand.normalized_domain);
+      const isNew = created.has(brandId);
+      const verifiedDomain = brand.normalized_domain && (audit?.websiteVerified ?? brand.metadata?.website_verified === true);
+      // Re-score existing evidence without replacing drafts. Unverified sites cannot drive paid lookups.
+      const enrich = (isNew || !brand.status || options.forceAudit) && verifiedDomain && brand.icp_segment !== 'BELOW_MOQ';
+      if (enrich) {
+        const displayBrand = cleanDisplayBrandName(brand.canonical_name, brand.normalized_domain);
 
-      // Run independent per-brand enrichments in parallel
-      await Promise.all([
-        options.enrichCustoms
-          ? probePublicCustomsIndex(pool, workspaceId, brand.id, brand.canonical_name, brand.aliases).catch(() => 0)
-          : Promise.resolve(0),
-        options.enrichAmazon
-          ? enrichBrandAmazonReviews(pool, workspaceId, brand.id, displayBrand, undefined, brand.hq_country || 'US').catch(() => null)
-          : Promise.resolve(null),
-        options.enrichPublicPain !== false && brand.icp_segment === 'A1_NATIVE'
-          ? enrichBrandPublicReviewPain(pool, workspaceId, brand.id, displayBrand).catch(() => 0)
-          : Promise.resolve(0),
-      ]);
+        // Run independent per-brand enrichments in parallel
+        await Promise.all([
+          options.enrichCustoms
+            ? probePublicCustomsIndex(pool, workspaceId, brand.id, brand.canonical_name, brand.aliases).catch(() => 0)
+            : Promise.resolve(0),
+          options.enrichAmazon
+            ? enrichBrandAmazonReviews(pool, workspaceId, brand.id, displayBrand, undefined, brand.hq_country || 'US').catch(() => null)
+            : Promise.resolve(null),
+          options.enrichPublicPain !== false && brand.icp_segment === 'A1_NATIVE'
+            ? enrichBrandPublicReviewPain(pool, workspaceId, brand.id, displayBrand).catch(() => 0)
+            : Promise.resolve(0),
+        ]);
 
-      // Recalculate initial ICP + supply + timing score first so paid contact waterfall & deep browser customs render only fire on worthy leads
-      const preScore = await recalculateBrandOpportunity(pool, workspaceId, brand.id);
-      if (!preScore || preScore.targetStatus === 'DISQUALIFIED') return;
-      await Promise.all([
-        options.enrichCustoms && preScore.totalScore >= 60 && isBrowserFetchEnabled()
-          ? probePublicCustomsIndex(pool, workspaceId, brand.id, brand.canonical_name, brand.aliases, {
-              deepRender: true,
-            }).catch(() => 0)
-          : Promise.resolve(0),
-        options.enrichContacts !== false && preScore.totalScore >= 35
-          ? runPeopleWaterfallForBrand(pool, workspaceId, {
-              id: brand.id,
-              canonicalName: brand.canonical_name,
-              domain: brand.normalized_domain,
-              estimatedHeadcount: brand.estimated_headcount,
-              icpSegment: brand.icp_segment,
-            }).catch(() => null)
-          : Promise.resolve(null),
-      ]);
+        // Recalculate initial ICP + supply + timing score first so paid contact waterfall & deep browser customs render only fire on worthy leads
+        const preScore = await recalculateBrandOpportunity(pool, workspaceId, brand.id);
+        if (!preScore || preScore.targetStatus === 'DISQUALIFIED') return;
+        await Promise.all([
+          options.enrichCustoms && preScore.totalScore >= 60 && isBrowserFetchEnabled()
+            ? probePublicCustomsIndex(pool, workspaceId, brand.id, brand.canonical_name, brand.aliases, {
+                deepRender: true,
+              }).catch(() => 0)
+            : Promise.resolve(0),
+          options.enrichContacts !== false && preScore.totalScore >= 35
+            ? runPeopleWaterfallForBrand(pool, workspaceId, {
+                id: brand.id,
+                canonicalName: brand.canonical_name,
+                domain: brand.normalized_domain,
+                estimatedHeadcount: brand.estimated_headcount,
+                icpSegment: brand.icp_segment,
+              }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+      }
 
       const finalScore = await recalculateBrandOpportunity(pool, workspaceId, brand.id);
-      if (finalScore && (finalScore.targetStatus === 'READY_FOR_BATTLE' || finalScore.targetStatus === 'HIGH_FIT_NEEDS_CONTACT')) {
+      if (!finalScore || finalScore.targetStatus === 'DISQUALIFIED') return;
+      if (isNew) added++;
+      else updated++;
+      if (finalScore.targetStatus === 'READY_FOR_BATTLE' || finalScore.targetStatus === 'HIGH_FIT_NEEDS_CONTACT') {
+        if (isNew) qualified++;
+        if (isNew && finalScore.targetStatus === 'READY_FOR_BATTLE') readyForBattle++;
+        if (!enrich) return;
         const oppRow = (
           await pool.query<{ id: string }>('SELECT id FROM opportunities WHERE workspace_id = $1 AND brand_id = $2', [
             workspaceId,
@@ -340,12 +366,14 @@ export async function finalizeBrandsPipeline(
         if (oppRow) {
           await generateOpportunityPitch(pool, workspaceId, oppRow.id).catch(() => null);
         }
-        if (finalScore.targetStatus === 'READY_FOR_BATTLE') readyForBattle++;
       }
     });
 
     await recomputeConnectorAttributionStats(pool, workspaceId);
-    return { processed: uniqueIds.length, readyForBattle };
+    return {
+      processed: uniqueIds.length, readyForBattle, new_brands: added, new_qualified: qualified,
+      updated_brands: updated, excluded: uniqueIds.length - added - updated,
+    };
   });
 }
 
@@ -639,111 +667,69 @@ export async function runConnectorSync(
   let metrics: Record<string, unknown> = {};
   let errorMessage = '';
 
+  // Manual and scheduled runs share one cursor per source and workspace.
+  let lock: pg.PoolClient | undefined;
+  const lockKey = `${workspaceId}:${connectorType}`;
   try {
+    lock = await pool.connect();
+    const { rows } = await lock.query<{ acquired: boolean }>(
+      'SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS acquired', [lockKey],
+    );
+    if (!rows[0].acquired) throw new Error('该数据源已有采集任务正在运行，已跳过重复请求');
     const searchRuntime = await syncSearchRuntimeFromWorkspace(pool, workspaceId);
     await runWithSearchRuntime(searchRuntime.runtimeConfig, async () => {
       let brandIds: string[] = [];
       let errors: string[] = [];
 
-      const emergingHandlers: Record<
-        string,
-        () => Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }>
-      > = {
+      let discovery: DiscoveryBatch | undefined;
+      const sources: Record<string, () => Promise<DiscoveryBatch & {
+        discovered: number; qualified: number; excludedGiants: number; errors: string[];
+      }>> = {
         EWG_CLEANING_VERIFIED: () => runEwgCleaningSync(pool, workspaceId, 14),
         FAIRE_CROWDFUND_RADAR: () => runFaireCrowdfundSync(pool, workspaceId, 16),
         CLEANING_NEWS_FUNDING_RSS: () => runCleaningNewsFundingSync(pool, workspaceId, 12),
-        META_AD_LIBRARY_RADAR: () => runMetaAdLibraryRadar(pool, workspaceId, 14),
         HIRING_INTENT_RADAR: () => runHiringIntentRadar(pool, workspaceId, 14),
         TRADE_SHOW_NEW_RELEASES: () => runTradeShowAndNewReleasesSync(pool, workspaceId, 16),
         CPSC_RECALL_MONITOR: () => runCpscRecallMonitorSync(pool, workspaceId, 14),
+        SHOPIFY_STOREFRONT_PROBE: () => runShopifyDiscoveryRadar(pool, workspaceId, 18),
+        SPECIALTY_RETAIL_DIRECTORY: () => runSpecialtyRetailSync(pool, workspaceId, 24),
+        USPTO_TRADEMARK_MONITOR: () => runUsptoTrademarkSync(pool, workspaceId, 16),
+        CUSTOMS_BOL_ENGINE: () => runCustomsPublicRadar(pool, workspaceId, 10),
       };
 
       if (connectorType === 'GLOBAL_COUNTRY_POD_RANKINGS') {
         const res = await runGlobalCountryPodRankings(pool, workspaceId, syncOptions || {});
-        brandIds = res.brandIds;
+        discovery = res;
         errors = res.errors;
         metrics = {
-          countries: res.countriesProcessed,
-          discovered: res.discovered,
-          qualified: res.qualified,
-          excluded_giants: res.excludedGiants,
-          filtered_white_labels: res.filteredWhiteLabels,
-          per_country: res.perCountrySummary,
+          countries: res.countriesProcessed, discovered: res.discovered, excluded_giants: res.excludedGiants,
+          filtered_white_labels: res.filteredWhiteLabels, per_country: res.perCountrySummary,
         };
-      } else if (emergingHandlers[connectorType]) {
-        const res = await emergingHandlers[connectorType]();
+      } else if (sources[connectorType]) {
+        const res = await sources[connectorType]();
+        discovery = res;
+        errors = res.errors;
+        metrics = { discovered: res.discovered, excluded_giants: res.excludedGiants };
+      } else if (connectorType === 'META_AD_LIBRARY_RADAR') {
+        const res = await runMetaAdLibraryRadar(pool, workspaceId, 14);
         brandIds = res.brandIds;
         errors = res.errors;
-        metrics = {
-          discovered: res.discovered,
-          qualified: res.qualified,
-          excluded_giants: res.excludedGiants,
-        };
+        metrics = { targeted_brands: res.discovered, qualified: res.qualified };
       } else if (connectorType === 'EPA_USDA_REGISTRY') {
         const res = await runEpaRegistrySync(pool, workspaceId, 25);
-        brandIds = res.brandIds;
+        discovery = res;
         errors = res.errors;
-        metrics = {
-          total_partners_parsed: res.totalPartnersParsed,
-          qualified: res.qualified,
-          excluded_giants: res.excludedGiants,
-        };
+        metrics = { total_partners_parsed: res.totalPartnersParsed, excluded_giants: res.excludedGiants };
       } else if (connectorType === 'GOV_CONTRACT_BUYERS') {
         const res = await runGovContractBuyersSync(pool, workspaceId, 15);
-        brandIds = res.brandIds;
+        discovery = res;
         errors = res.errors;
-        metrics = {
-          total_awards_scanned: res.totalAwardsScanned,
-          qualified: res.qualified,
-          excluded_giants: res.excludedGiants,
-        };
-      } else if (connectorType === 'SHOPIFY_STOREFRONT_PROBE') {
-        const res = await runShopifyDiscoveryRadar(pool, workspaceId, 18);
-        brandIds = res.brandIds;
-        errors = res.errors;
-        metrics = {
-          discovered: res.discovered,
-          qualified: res.qualified,
-          excluded_giants: res.excludedGiants,
-        };
-      } else if (connectorType === 'SPECIALTY_RETAIL_DIRECTORY') {
-        const res = await runSpecialtyRetailSync(pool, workspaceId, 24);
-        brandIds = res.brandIds;
-        errors = res.errors;
-        metrics = {
-          discovered: res.discovered,
-          qualified: res.qualified,
-          excluded_giants: res.excludedGiants,
-        };
-      } else if (connectorType === 'USPTO_TRADEMARK_MONITOR') {
-        const res = await runUsptoTrademarkSync(pool, workspaceId, 16);
-        brandIds = res.brandIds;
-        errors = res.errors;
-        metrics = {
-          discovered: res.discovered,
-          qualified: res.qualified,
-          excluded_giants: res.excludedGiants,
-        };
-      } else if (connectorType === 'CUSTOMS_BOL_ENGINE') {
-        const res = await runCustomsPublicRadar(pool, workspaceId, 10);
-        brandIds = res.brandIds;
-        errors = res.errors;
-        metrics = {
-          discovered: res.discovered,
-          qualified: res.qualified,
-          excluded_giants: res.excludedGiants,
-        };
+        metrics = { total_awards_scanned: res.totalAwardsScanned, excluded_giants: res.excludedGiants, page: res.page, next_page: res.nextPage };
       } else if (connectorType === 'DATAFORSEO_AMAZON') {
         const res = await runDataForSeoAmazonRadar(pool, workspaceId, 3);
-        brandIds = res.brandIds;
+        discovery = res;
         errors = res.errors;
-        metrics = {
-          mode: res.mode,
-          discovered: res.discovered,
-          qualified: res.qualified,
-          excluded_giants: res.excludedGiants,
-        };
-        if (res.mode === 'SKIPPED_NO_CREDENTIALS') status = 'PARTIAL';
+        metrics = { mode: res.mode, discovered: res.discovered, excluded_giants: res.excludedGiants };
       } else if (
         connectorType === 'APOLLO_PEOPLE_WATERFALL' ||
         connectorType === 'ICYPEAS_EMAIL_FINDER' ||
@@ -756,6 +742,10 @@ export async function runConnectorSync(
            FROM opportunities o
            JOIN brands b ON b.id = o.brand_id
            WHERE o.workspace_id = $1 AND o.status IN ('HIGH_FIT_NEEDS_CONTACT', 'READY_FOR_BATTLE')
+             AND b.normalized_domain IS NOT NULL AND b.metadata->>'website_verified' = 'true'
+             AND (SELECT count(*) FROM contacts c WHERE c.brand_id = b.id AND NOT c.rejected_by_user
+                  AND c.email <> '' AND c.deliverability = 'DELIVERABLE' AND c.tenure_status <> 'LIKELY_DEPARTED'
+                  AND c.seniority_role IN ('FOUNDER','OPS_SUPPLY_CHAIN','SOURCING','PRODUCT_DEV','BUYER')) < 2
            ORDER BY (o.status = 'HIGH_FIT_NEEDS_CONTACT') DESC, o.total_score DESC LIMIT 12`,
           [workspaceId],
         );
@@ -786,7 +776,7 @@ export async function runConnectorSync(
           `SELECT b.id, b.canonical_name, b.normalized_domain, b.aliases
            FROM opportunities o
            JOIN brands b ON b.id = o.brand_id
-           WHERE o.workspace_id = $1
+           WHERE o.workspace_id = $1 AND o.status <> 'DISQUALIFIED'
              AND b.icp_segment NOT IN ('EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED')
              AND b.hq_country IN ('US', '')
              AND (b.metadata->>'sec_cik' IS NULL OR o.status = 'HIGH_FIT_NEEDS_CONTACT')
@@ -825,6 +815,9 @@ export async function runConnectorSync(
         const toCheck = await pool.query<{ id: string; email: string; brand_id: string }>(
           `SELECT id, email, brand_id FROM contacts
            WHERE workspace_id = $1 AND email <> '' AND COALESCE(rejected_by_user, FALSE) = FALSE AND ${statusFilter}
+             AND (verified_at IS NULL OR verified_at < NOW() - INTERVAL '7 days')
+             AND NOT EXISTS (SELECT 1 FROM opportunities o WHERE o.brand_id = contacts.brand_id AND o.status = 'DISQUALIFIED')
+           ORDER BY verified_at ASC NULLS FIRST, id
            LIMIT 25`,
           [workspaceId],
         );
@@ -849,16 +842,16 @@ export async function runConnectorSync(
         throw new Error(`Unsupported connector: ${connectorType}`);
       }
 
-      const contactConnectors = new Set([
-        'APOLLO_PEOPLE_WATERFALL',
-        'ICYPEAS_EMAIL_FINDER',
-        'FULLENRICH_WATERFALL',
-        'PROSPEO_EMAIL_FINDER',
-        'HUNTER_DOMAIN_FINDER',
-        'SEC_EDGAR_FORM_D',
-        'BOUNCEBAN_CATCHALL_VERIFIER',
-        'MILLIONVERIFIER_VALIDATOR',
-      ]);
+      if (discovery) {
+        // Resume evidence saved just before an interruption, without counting it as a new brand.
+        const pending = await pool.query<{ brand_id: string }>(
+          `SELECT DISTINCT brand_id FROM source_candidates
+           WHERE workspace_id = $1 AND connector_type = $2 AND needs_scoring`, [workspaceId, connectorType],
+        );
+        brandIds = [...discovery.brandIds, ...pending.rows.map(row => row.brand_id)];
+        const { skipped, filtered, deferred, failed } = discovery;
+        Object.assign(metrics, { skipped, filtered, deferred, failed });
+      }
       const customsEnabled = (
         await pool.query<{ enabled: boolean }>(
           "SELECT enabled FROM source_connectors WHERE workspace_id = $1 AND connector_type = 'CUSTOMS_BOL_ENGINE'",
@@ -866,16 +859,25 @@ export async function runConnectorSync(
         )
       ).rows[0]?.enabled;
       const fin = await finalizeBrandsPipeline(pool, workspaceId, brandIds, {
-        enrichContacts: !contactConnectors.has(connectorType),
+        createdIds: discovery?.createdIds,
+        enrichContacts: !!discovery,
         enrichCustoms: Boolean(customsEnabled) && connectorType !== 'CUSTOMS_BOL_ENGINE',
         enrichAmazon:
           connectorType !== 'DATAFORSEO_AMAZON' &&
           connectorType !== 'GOV_CONTRACT_BUYERS' &&
           connectorType !== 'GLOBAL_COUNTRY_POD_RANKINGS',
-        enrichPublicPain: !contactConnectors.has(connectorType),
+        enrichPublicPain: !!discovery,
       });
 
-      metrics = { ...metrics, ...fin };
+      metrics = { ...metrics, ...fin, errors: errors.length };
+      if (discovery) {
+        if (brandIds.length) await pool.query(
+          `UPDATE source_candidates SET needs_scoring = FALSE WHERE workspace_id = $1 AND connector_type = $2
+           AND needs_scoring AND brand_id = ANY($3::uuid[])`, [workspaceId, connectorType, brandIds],
+        );
+        metrics.qualified = fin.new_qualified;
+        metrics.filtered = discovery.filtered + fin.excluded;
+      }
       if (errors.length > 0) {
         status = 'PARTIAL';
         errorMessage = errors.slice(0, 5).join(' | ');
@@ -886,12 +888,17 @@ export async function runConnectorSync(
     errorMessage = err instanceof Error ? err.message : String(err);
   }
 
-  await pool.query(
-    `UPDATE source_sync_runs
-     SET status = $2, metrics = $3::jsonb, error_message = $4, finished_at = NOW()
-     WHERE id = $1`,
-    [runId, status, JSON.stringify(metrics), errorMessage],
-  );
+  try {
+    await (lock ?? pool).query(
+      `UPDATE source_sync_runs
+       SET status = $2, metrics = $3::jsonb, error_message = $4, finished_at = NOW()
+       WHERE id = $1`,
+      [runId, status, JSON.stringify(metrics), errorMessage],
+    );
+  } finally {
+    // Close this session only after publishing the cursor; never put a locked client back in the pool.
+    lock?.release(true);
+  }
 
   await pool.query(
     `UPDATE source_connectors

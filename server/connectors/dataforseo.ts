@@ -1,7 +1,7 @@
 import type pg from 'pg';
 import { getConfig, unsealSecret, type ProductCategory } from '../config.ts';
 import { getCountryMarket } from '../lib/country-markets.ts';
-import { mapWithConcurrency } from '../lib/concurrency.ts';
+import { scanCandidates } from '../lib/discovery.ts';
 import {
   clusterReviewDefects,
   detectCategoriesFromText,
@@ -396,22 +396,24 @@ export async function enrichBrandAmazonReviews(
   asinOverride?: string,
   countryCode = 'US',
 ): Promise<{ mode: 'AISA_DATAFORSEO' | 'PUBLIC_SERP'; reviewsParsed: number; signalsCreated: number; amazonUrl: string }> {
-  // Freshness guard: skip paying for Amazon reviews if this brand already pulled Amazon review signals within 14 days
-  const freshReviewRow = (
-    await pool.query<{ n: string }>(
-      `SELECT count(*)::text AS n FROM commercial_signals
-       WHERE workspace_id = $1 AND brand_id = $2
-         AND dedup_key LIKE 'amz-rev:%'
-         AND observed_at > NOW() - INTERVAL '14 days'`,
-      [workspaceId, brandId],
-    )
-  ).rows[0];
-  if (Number(freshReviewRow?.n || 0) > 0) {
+  const market = getCountryMarket(countryCode) || getCountryMarket('US')!;
+  // Signal fingerprints are hashes. Scope the actual review evidence by market and optional ASIN.
+  const fresh = await pool.query(
+    `SELECT 1 FROM commercial_signals s
+     JOIN brand_skus sku ON sku.id = s.sku_id AND sku.brand_id = s.brand_id AND sku.workspace_id = s.workspace_id
+     WHERE s.workspace_id = $1 AND s.brand_id = $2 AND s.source_connector_type = 'DATAFORSEO_AMAZON'
+       AND s.trust_tier = 'AGGREGATED_SIGNAL' AND sku.channel = 'AMAZON'
+       AND ($4 = '' OR sku.external_sku_id = $4)
+       AND s.fingerprint = encode(digest(s.brand_id::text || ':' || s.signal_type || ':amz-rev:' || $3 || ':' ||
+             sku.external_sku_id || ':' || s.signal_type, 'sha256'), 'hex')
+       AND s.observed_at > NOW() - INTERVAL '14 days' LIMIT 1`,
+    [workspaceId, brandId, market.code, asinOverride || ''],
+  );
+  if (fresh.rowCount) {
     return { mode: 'AISA_DATAFORSEO', reviewsParsed: 0, signalsCreated: 0, amazonUrl: '' };
   }
 
   const creds = await getAisaAmazonCredentials(pool, workspaceId);
-  const market = getCountryMarket(countryCode) || getCountryMarket('US')!;
   const amzDomain = market.amazonDomain || 'amazon.com';
   const amzLoc = market.amazonDomain ? market.dataForSeoLocationCode : 2840;
   const amzLang = market.amazonLanguageCode || 'en_US';
@@ -629,14 +631,7 @@ export async function runDataForSeoAmazonRadar(
   pool: pg.Pool,
   workspaceId: string,
   maxKeywords = 3,
-): Promise<{
-  mode: 'AISA_DATAFORSEO' | 'SKIPPED_NO_CREDENTIALS';
-  discovered: number;
-  qualified: number;
-  excludedGiants: number;
-  brandIds: string[];
-  errors: string[];
-}> {
+) {
   const creds = await getAisaAmazonCredentials(pool, workspaceId);
   if (!creds) {
     return {
@@ -644,7 +639,7 @@ export async function runDataForSeoAmazonRadar(
       discovered: 0,
       qualified: 0,
       excludedGiants: 0,
-      brandIds: [],
+      brandIds: [], createdIds: [], skipped: 0, filtered: 0, failed: 0, deferred: 0,
       errors: ['未配置 AIsa API Key；Amazon BSR 榜单与近90天差评自动抓取已优雅跳过（可在数据源配置 AISA_API_KEY）。'],
     };
   }
@@ -656,9 +651,7 @@ export async function runDataForSeoAmazonRadar(
   ];
 
   let discovered = 0;
-  let qualified = 0;
   let excludedGiants = 0;
-  const brandIds: string[] = [];
   const errors: string[] = [];
 
   const uniqueCandidates = new Map<
@@ -697,8 +690,8 @@ export async function runDataForSeoAmazonRadar(
 
       for (const item of res.data.items || []) {
         if (!item.asin || !item.title) continue;
-        const validated = validateAmazonProductCandidate({ asin: item.asin, title: item.title });
-        if (!validated) continue;
+        const validated = validateAmazonProductCandidate({ asin: item.asin, title: item.title, expectedBrandName: item.brand });
+        if (!validated || validated.category !== kw.cat) continue;
         const rank = item.rank_absolute || 20;
         if (rank > 250) continue;
         const brandName = (item.brand || item.title.split(/\s+/)[0] || '').trim();
@@ -726,8 +719,8 @@ export async function runDataForSeoAmazonRadar(
 
         uniqueCandidates.set(normKey, {
           brandName,
-          asin: item.asin,
-          title: item.title,
+          asin: validated.asin,
+          title: validated.title,
           estUnits,
           url: item.url || `https://www.amazon.com/dp/${item.asin}`,
           cat: kw.cat,
@@ -739,15 +732,16 @@ export async function runDataForSeoAmazonRadar(
     }
   }
 
-  await mapWithConcurrency([...uniqueCandidates.values()], 3, async (cand) => {
-    try {
+  const batch = await scanCandidates(pool, workspaceId, 'DATAFORSEO_AMAZON',
+    [...uniqueCandidates.values()], uniqueCandidates.size, errors,
+    cand => ({ key: cand.asin, name: cand.brandName }), async cand => {
       const links = await resolveEntityWebsiteAndLinkedin(cand.brandName, 'laundry home care');
       let probed = null;
       if (links.domain) {
         probed = await probeStorefrontDomain(pool, workspaceId, links.domain, {
           discoverySource: 'DATAFORSEO_AMAZON',
           hintBrandName: cand.brandName,
-        }).catch(() => null);
+        });
         if (probed?.excludedGiant) {
           excludedGiants++;
           return;
@@ -772,13 +766,14 @@ export async function runDataForSeoAmazonRadar(
         return;
       }
 
-      await enrichBrandAmazonReviews(pool, workspaceId, brand.id, cand.brandName, cand.asin);
-      qualified++;
-      brandIds.push(brand.id);
-    } catch (e) {
-      errors.push(`${cand.brandName}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  });
+      const created = brand.created || !!probed?.created;
+      if (created) await enrichBrandAmazonReviews(pool, workspaceId, brand.id, cand.brandName, cand.asin);
+      await upsertSku(pool, workspaceId, brand.id, {
+        channel: 'AMAZON', externalSkuId: cand.asin, category: cand.cat, title: cand.title, productUrl: cand.url,
+      });
+      return { id: brand.id, created };
+    });
 
-  return { mode: 'AISA_DATAFORSEO', discovered, qualified, excludedGiants, brandIds, errors };
+  batch.filtered += discovered - uniqueCandidates.size;
+  return { ...batch, mode: 'AISA_DATAFORSEO', discovered, qualified: batch.brandIds.length, excludedGiants, errors };
 }

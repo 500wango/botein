@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { scanCandidates } from '../lib/discovery.ts';
 import { mapWithConcurrency } from '../lib/concurrency.ts';
 import {
   cleanDisplayBrandName,
@@ -94,7 +95,7 @@ export async function runUsptoTrademarkSync(
   pool: pg.Pool,
   workspaceId: string,
   maxLeads = 10,
-): Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const leads = new Map<string, TrademarkLead>();
   const errors: string[] = [];
 
@@ -139,14 +140,10 @@ export async function runUsptoTrademarkSync(
     }
   }
 
-  let discovered = 0;
-  let qualified = 0;
   let excludedGiants = 0;
-  const brandIds: string[] = [];
-
-  await mapWithConcurrency([...leads.values()].slice(0, maxLeads), 4, async (lead) => {
-    try {
-      discovered++;
+  const batch = await scanCandidates(pool, workspaceId, 'USPTO_TRADEMARK_MONITOR', [...leads.values()], maxLeads, errors,
+    lead => ({ key: lead.serialNo || lead.sourceUrl, name: lead.ownerName }),
+    async (lead) => {
       const giant = detectGiantParent(`${lead.markName} ${lead.ownerName}`);
       const selfMfg = detectSelfManufacturer(`${lead.markName} ${lead.ownerName}`);
       const industrial = detectIndustrialCleaningEntity(lead.ownerName, lead.goodsDesc);
@@ -182,40 +179,36 @@ export async function runUsptoTrademarkSync(
 
       let probed = null;
       if (links.domain) {
-        try {
-          probed = await probeStorefrontDomain(pool, workspaceId, links.domain, {
-            discoverySource: 'USPTO_TRADEMARK_MONITOR',
-            hintBrandName: preferredBrandName,
-          });
-        } catch {
-          // pre-launch trademark may not have storefront yet
-        }
+        probed = await probeStorefrontDomain(pool, workspaceId, links.domain, {
+          discoverySource: 'USPTO_TRADEMARK_MONITOR',
+          hintBrandName: preferredBrandName,
+        });
       }
       if (probed?.excludedGiant) {
         excludedGiants++;
         return;
       }
 
-      const brandId = probed?.brandId
-        ? probed.brandId
-        : (
-            await upsertBrandEntity(pool, workspaceId, {
-              canonicalName: preferredBrandName,
-              aliases: [lead.ownerName, lead.markName],
-              domain: links.domain,
-              website: links.website,
-              linkedinUrl: links.linkedinUrl,
-              icpSegment: 'A2_ADJACENT',
-              categories: cats.length ? cats : ['LAUNDRY_PODS'],
-              discoverySource: 'USPTO_TRADEMARK_MONITOR',
-              metadata: {
-                uspto_serial: lead.serialNo,
-                trademark_owner: lead.ownerName,
-                trademark_wordmark: lead.markName,
-                filing_date: lead.filingDate,
-              },
-            })
-          ).id;
+      const brand = probed
+        ? { id: probed.brandId, created: probed.created, icpSegment: probed.icpSegment }
+        : await upsertBrandEntity(pool, workspaceId, {
+          canonicalName: preferredBrandName,
+          aliases: [lead.ownerName, lead.markName],
+          domain: links.domain,
+          website: links.website,
+          linkedinUrl: links.linkedinUrl,
+          icpSegment: 'A2_ADJACENT',
+          categories: cats.length ? cats : ['LAUNDRY_PODS'],
+          discoverySource: 'USPTO_TRADEMARK_MONITOR',
+          metadata: {
+            uspto_serial: lead.serialNo,
+            trademark_owner: lead.ownerName,
+            trademark_wordmark: lead.markName,
+            filing_date: lead.filingDate,
+          },
+        });
+      if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(brand.icpSegment)) return;
+      const brandId = brand.id;
 
       await upsertSignal(pool, workspaceId, brandId, {
         signalType: 'TRADEMARK_FILING',
@@ -235,12 +228,8 @@ export async function runUsptoTrademarkSync(
         dedupKey: `tm:${lead.serialNo || lead.markName}`,
       });
 
-      qualified++;
-      brandIds.push(brandId);
-    } catch (e) {
-      errors.push(`${lead.markName}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  });
+      return brand;
+    });
 
-  return { discovered, qualified, excludedGiants, brandIds, errors };
+  return { ...batch, discovered: leads.size, qualified: batch.brandIds.length, excludedGiants, errors };
 }

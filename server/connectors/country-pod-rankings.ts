@@ -1,6 +1,6 @@
 import type pg from 'pg';
 import { getCountryMarket, getMarketsByCodes, type CountryMarketConfig } from '../lib/country-markets.ts';
-import { mapWithConcurrency } from '../lib/concurrency.ts';
+import { scanCandidates, type DiscoveryBatch } from '../lib/discovery.ts';
 import {
   assessLocalBrandOrigin,
   detectCategoriesFromText,
@@ -130,7 +130,7 @@ export function isValidLaundryPodListing(listing: RawCountryPodListing): boolean
   if (listing.channel === 'AMAZON' && listing.asin) {
     const v = validateAmazonProductCandidate({ asin: listing.asin, title });
     if (!v) return false;
-    return v.category === 'LAUNDRY_PODS' || v.category === 'LAUNDRY_SHEETS' || v.category === 'SCENT_BOOSTERS';
+    return v.category === 'LAUNDRY_PODS';
   }
 
   const cats = detectCategoriesFromText(title);
@@ -191,12 +191,16 @@ export function aggregateCountryBrandRankings(
     }
   >();
 
+  const seenListings = new Set<string>();
   for (const item of listings) {
     if (!isValidLaundryPodListing(item)) continue;
     const brandName = extractCleanPodBrandName(item.brandRaw, item.title);
     if (!brandName) continue;
     const key = brandName.toLowerCase().replace(/[^a-z0-9\u00C0-\u024F\u0370-\u04FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF\u0E00-\u0E7F\u0600-\u06FF]/g, '');
     if (key.length < 2) continue;
+    const listingId = item.asin?.toUpperCase() || item.url || `${item.channel}:${item.title}`;
+    if (seenListings.has(listingId)) continue;
+    seenListings.add(listingId);
 
     let g = groups.get(key);
     if (!g) {
@@ -522,18 +526,9 @@ export async function runGlobalCountryPodRankings(
   pool: pg.Pool,
   workspaceId: string,
   options: GlobalCountryPodSyncOptions = {},
-): Promise<{
-  countriesProcessed: string[];
-  discovered: number;
-  qualified: number;
-  excludedGiants: number;
-  filteredWhiteLabels: number;
-  brandIds: string[];
-  errors: string[];
-  perCountrySummary: Record<string, { rawListings: number; rankedBrands: number; qualified: number; excludedGiants: number }>;
-}> {
+) {
   const errors: string[] = [];
-  const brandIds: string[] = [];
+  const total: DiscoveryBatch = { brandIds: [], createdIds: [], skipped: 0, filtered: 0, failed: 0, deferred: 0 };
   const perCountrySummary: Record<string, { rawListings: number; rankedBrands: number; qualified: number; excludedGiants: number }> = {};
 
   // Resolve target countries: explicit request -> connector config -> workspace supported_markets -> US fallback
@@ -562,7 +557,7 @@ export async function runGlobalCountryPodRankings(
   const rankMin = Math.max(1, Number(cfgRankMin ?? cfg.rank_min ?? 10));
   const rankMax = Math.max(rankMin, Number(cfgRankMax ?? cfg.rank_max ?? 50));
   const strictRawBand = Boolean(cfgStrictRaw ?? cfg.strict_raw_band ?? false);
-  const maxBrandsPerCountry = Math.min(45, Math.max(3, Number(cfgMaxPerCountry ?? cfg.max_brands_per_country ?? 12)));
+  const maxBrandsPerCountry = Math.min(45, Math.max(1, Math.floor(Number(cfgMaxPerCountry ?? cfg.max_brands_per_country ?? 12)) || 12));
 
   let discovered = 0;
   let qualified = 0;
@@ -579,20 +574,19 @@ export async function runGlobalCountryPodRankings(
 
     discovered += allRanked.length;
     excludedGiants += marketGiants;
-    let marketQualified = 0;
-
-    await mapWithConcurrency(selectedChallengers.slice(0, maxBrandsPerCountry * 2), 4, async (cand) => {
-      if (marketQualified >= maxBrandsPerCountry) return;
-
-      try {
+    if (!rawListings.length) errors.push(`${market.code} 未返回榜单，保留原采集进度`);
+    const batch = await scanCandidates(pool, workspaceId, 'GLOBAL_COUNTRY_POD_RANKINGS',
+      selectedChallengers, maxBrandsPerCountry, errors,
+      cand => ({ key: `${market.code}:${cand.brandKey}`, name: cand.brandName }),
+      async (cand) => {
         const resolved = await resolveEntityWebsiteAndLinkedin(cand.brandName, market.localSearchContext, {
           countryCode: market.code,
         });
-        if (marketQualified >= maxBrandsPerCountry) return;
         const verifiedDomain = resolved.websiteVerified ? resolved.domain : '';
         const verifiedWebsite = resolved.websiteVerified ? resolved.website : '';
 
         let brandId = '';
+        let created = false;
         let storefrontVerified = false;
         let inferredCountry = market.code;
         let icpSegment: 'A1_NATIVE' | 'B_DISTRIBUTOR' = detectWholesaleBuyerEntity(cand.brandName, cand.topTitle).isBuyer
@@ -604,13 +598,15 @@ export async function runGlobalCountryPodRankings(
             discoverySource: 'GLOBAL_COUNTRY_POD_RANKINGS',
             hintBrandName: cand.brandName,
             countryHint: market.code,
-          }).catch(() => null);
+          });
           if (probed?.excludedGiant) {
             excludedGiants++;
             return;
           }
           if (probed) {
+            if (probed.icpSegment === 'REJECTED') return;
             brandId = probed.brandId;
+            created = probed.created;
             storefrontVerified = true;
           }
           // Do not force market.currency onto generic .com domains when assessing local origin
@@ -658,6 +654,7 @@ export async function runGlobalCountryPodRankings(
             return;
           }
           brandId = up.id;
+          created = up.created;
         } else {
           await pool.query(
             `UPDATE brands SET
@@ -685,7 +682,7 @@ export async function runGlobalCountryPodRankings(
         if (topSample) {
           const skuChannel = topSample.channel === 'AMAZON' ? 'AMAZON' : 'RETAIL';
           const skuExternalId =
-            topSample.asin || `${market.code}-${cand.brandKey.slice(0, 16)}-${topSample.rank}`;
+            topSample.asin || `${market.code}:${topSample.url || topSample.title}`;
           await upsertSku(pool, workspaceId, brandId, {
             channel: skuChannel,
             externalSkuId: skuExternalId,
@@ -718,6 +715,7 @@ export async function runGlobalCountryPodRankings(
 
         await upsertSignal(pool, workspaceId, brandId, {
           signalType: 'LOCAL_MARKET_TOP_50',
+          snapshot: true,
           trustTier: 'STRUCTURED_FACT',
           severityScore: originStatus === 'VERIFIED_LOCAL' ? 24 : 21,
           sampleSize: cand.skuCount,
@@ -734,20 +732,20 @@ export async function runGlobalCountryPodRankings(
           dedupKey: `country-pod-rank:${market.code}`,
         });
 
-        if (marketQualified < maxBrandsPerCountry) {
-          marketQualified++;
-          qualified++;
-          brandIds.push(brandId);
-        }
-      } catch (e) {
-        errors.push(`${market.code}/${cand.brandName}: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    });
+        return { id: brandId, created };
+      });
 
+    total.brandIds.push(...batch.brandIds);
+    total.createdIds.push(...batch.createdIds);
+    total.skipped += batch.skipped;
+    total.failed += batch.failed;
+    total.filtered += batch.filtered + marketGiants;
+    total.deferred += batch.deferred;
+    qualified += batch.brandIds.length;
     perCountrySummary[market.code] = {
       rawListings: rawListings.length,
       rankedBrands: allRanked.length,
-      qualified: marketQualified,
+      qualified: batch.brandIds.length,
       excludedGiants: marketGiants,
     };
   }
@@ -758,7 +756,7 @@ export async function runGlobalCountryPodRankings(
     qualified,
     excludedGiants,
     filteredWhiteLabels,
-    brandIds,
+    ...total,
     errors,
     perCountrySummary,
   };

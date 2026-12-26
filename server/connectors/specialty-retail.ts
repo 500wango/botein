@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import { mapWithConcurrency } from '../lib/concurrency.ts';
+import { scanCandidates } from '../lib/discovery.ts';
 import {
   detectCategoriesFromText,
   detectGiantParent,
@@ -278,7 +278,7 @@ export async function runSpecialtyRetailSync(
   pool: pg.Pool,
   workspaceId: string,
   maxBrands = 24,
-): Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const byBrand = new Map<string, RetailHitCandidate>();
   const errors: string[] = [];
 
@@ -319,26 +319,10 @@ export async function runSpecialtyRetailSync(
     }
   }
 
-  // Skip brands already discovered via SPECIALTY_RETAIL_DIRECTORY so repeated runs increment cleanly
-  const existingNames = new Set(
-    (
-      await pool.query<{ canonical_name: string }>(
-        "SELECT canonical_name FROM brands WHERE workspace_id = $1 AND 'SPECIALTY_RETAIL_DIRECTORY' = ANY(discovery_sources)",
-        [workspaceId],
-      )
-    ).rows.map((r) => normalizeCompanyName(r.canonical_name)),
-  );
-  const candidates = [...byBrand.values()].filter((c) => !existingNames.has(normalizeCompanyName(c.brandName)));
-  const batch = (candidates.length ? candidates : [...byBrand.values()]).slice(0, maxBrands);
-
-  let discovered = 0;
-  let qualified = 0;
   let excludedGiants = 0;
-  const brandIds: string[] = [];
-
-  await mapWithConcurrency(batch, 4, async (cand) => {
-    try {
-      discovered++;
+  const batch = await scanCandidates(pool, workspaceId, 'SPECIALTY_RETAIL_DIRECTORY', [...byBrand.values()], maxBrands, errors,
+    cand => ({ key: `${cand.channel}:${cand.brandName}`, name: cand.brandName }),
+    async (cand) => {
       const giant = detectGiantParent(cand.brandName);
       const selfMfg = detectSelfManufacturer(cand.brandName);
       const industrial = detectIndustrialCleaningEntity(cand.brandName, cand.snippet);
@@ -364,35 +348,31 @@ export async function runSpecialtyRetailSync(
 
       let probed = null;
       if (links.domain) {
-        try {
-          probed = await probeStorefrontDomain(pool, workspaceId, links.domain, {
-            discoverySource: 'SPECIALTY_RETAIL_DIRECTORY',
-            hintBrandName: cand.brandName,
-            icpSegmentHint: wholesaleCls.isBuyer ? 'B_DISTRIBUTOR' : undefined,
-          });
-        } catch {
-          // storefront probe optional
-        }
+        probed = await probeStorefrontDomain(pool, workspaceId, links.domain, {
+          discoverySource: 'SPECIALTY_RETAIL_DIRECTORY',
+          hintBrandName: cand.brandName,
+          icpSegmentHint: wholesaleCls.isBuyer ? 'B_DISTRIBUTOR' : undefined,
+        });
       }
       if (probed?.excludedGiant) {
         excludedGiants++;
         return;
       }
 
-      const brandId = probed?.brandId
-        ? probed.brandId
-        : (
-            await upsertBrandEntity(pool, workspaceId, {
-              canonicalName: cand.brandName,
-              domain: links.domain,
-              website: links.website,
-              linkedinUrl: links.linkedinUrl,
-              icpSegment: wholesaleCls.isBuyer ? 'B_DISTRIBUTOR' : cats.length ? 'A1_NATIVE' : 'A2_ADJACENT',
-              categories: cats,
-              discoverySource: 'SPECIALTY_RETAIL_DIRECTORY',
-              metadata: { specialty_channel: cand.channel },
-            })
-          ).id;
+      const brand = probed
+        ? { id: probed.brandId, created: probed.created, icpSegment: probed.icpSegment }
+        : await upsertBrandEntity(pool, workspaceId, {
+          canonicalName: cand.brandName,
+          domain: links.domain,
+          website: links.website,
+          linkedinUrl: links.linkedinUrl,
+          icpSegment: wholesaleCls.isBuyer ? 'B_DISTRIBUTOR' : cats.length ? 'A1_NATIVE' : 'A2_ADJACENT',
+          categories: cats,
+          discoverySource: 'SPECIALTY_RETAIL_DIRECTORY',
+          metadata: { specialty_channel: cand.channel },
+        });
+      if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(brand.icpSegment)) return;
+      const brandId = brand.id;
 
       if (cand.sampleSkuTitle) {
         const { packCount, pricePerUnit } = parsePackCountAndUnitPrice(cand.sampleSkuTitle, cand.samplePriceUsd ?? null);
@@ -422,12 +402,8 @@ export async function runSpecialtyRetailSync(
         dedupKey: `retail:${cand.channel}:${normalizeCompanyName(cand.brandName)}`,
       });
 
-      qualified++;
-      brandIds.push(brandId);
-    } catch (e) {
-      errors.push(`${cand.brandName}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  });
+      return brand;
+    });
 
-  return { discovered, qualified, excludedGiants, brandIds, errors };
+  return { ...batch, discovered: byBrand.size, qualified: batch.brandIds.length, excludedGiants, errors };
 }

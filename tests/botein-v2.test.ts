@@ -4,6 +4,8 @@ import test from 'node:test';
 import { ensureSchemaAndSeed } from '../server/db/migrate.ts';
 import { closePool, getPool } from '../server/db/pool.ts';
 import {
+  getAisaAccountStatus,
+  isAisaInBalanceCooldown,
   parseAisaFindWorkEmailResponse,
   parseAisaFindymailResponse,
   parseAisaFullEnrichWorkEmailResponse,
@@ -24,6 +26,7 @@ import {
   setBrowserRendererForTest,
 } from '../server/lib/browser-fetch.ts';
 import { mapWithConcurrency, TtlLruCache } from '../server/lib/concurrency.ts';
+import { scanCandidates } from '../server/lib/discovery.ts';
 import { isValidLaundryPodListing } from '../server/connectors/country-pod-rankings.ts';
 import {
   assessLocalBrandOrigin,
@@ -1100,6 +1103,33 @@ test('2d. Global 63-Country Top 10-50 Local Pod Ranking Engine, Multi-Language G
   }
 });
 
+test('Discovery resumes beyond known candidates, retries failures and never merges conflicting domains', async () => {
+  const pool = getPool();
+  await ensureSchemaAndSeed(pool);
+  const ws = (await pool.query("INSERT INTO workspaces (name, slug) VALUES ('Scan', gen_random_uuid()::text) RETURNING id")).rows[0].id;
+  try {
+    const add = (domain: string) => upsertBrandEntity(pool, ws, { canonicalName: 'River Bloom', domain, discoverySource: 'TEST' });
+    const first = await add('riverbloom.com');
+    const domains = ['riverbloom.com', 'riverbloom.co.uk'];
+    let fail = true;
+    const run = () => scanCandidates(pool, ws, 'TEST', domains, 1, [],
+      key => ({ key, name: 'River Bloom' }), async domain => {
+        if (fail && domain === domains[1]) throw new Error('temporary upstream failure');
+        return add(domain);
+      });
+    assert.equal((await run()).failed, 1);
+    fail = false;
+    const resumed = await run();
+    assert.equal(resumed.skipped, 1);
+    assert.equal(resumed.createdIds.length, 1);
+    assert.notEqual(resumed.createdIds[0], first.id);
+    assert.equal((await run()).skipped, 2);
+  } finally {
+    await pool.query('DELETE FROM workspaces WHERE id = $1', [ws]);
+    await closePool();
+  }
+});
+
 test('3. PostgreSQL 16 v2 Pipeline: pg_trgm entity resolution, 4D scoring, Solution Card matching, pitch & suppression', async () => {
   const pool = getPool();
   const { workspaceId: defaultWs } = await ensureSchemaAndSeed(pool);
@@ -2057,6 +2087,28 @@ test('21. Precision Overhaul & Plan B guards: placeholder/generic emails, SEC ho
 
   // Cleanup test brand
   await pool.query('DELETE FROM brands WHERE id = $1', [testBrand.id]);
+});
+
+test('AIsa: switching same-prefix keys isolates wallet state and distinguishes MCP failure from low balance', async t => {
+  const prefix = crypto.randomUUID();
+  const old = `${prefix}-old`;
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    const auth = new Headers(options.headers).get('authorization');
+    if (auth === `Bearer ${old}`) return Response.json({ ok: true, balance: { available_usd: 0 } });
+    if (url === 'https://api.aisa.one/v1/credits/balance' && auth === `Bearer ${prefix}-new`) {
+      return Response.json({ available_balance_micros_usd: 1_750_000 });
+    }
+    return new Response(null, { status: 401 });
+  });
+  assert.equal((await getAisaAccountStatus(old)).lowBalance, true);
+  const next = await getAisaAccountStatus(`${prefix}-new`);
+  assert.equal(next.ok, true);
+  assert.equal(next.availableUsd, 1.75);
+  assert.equal(next.mcpOk, false);
+  assert.equal(isAisaInBalanceCooldown(`${prefix}-new`), false);
+  const rejected = await getAisaAccountStatus(`${prefix}-rejected`);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.lowBalance, false);
 });
 
 test('22. Production hardening: secret key guard, security headers, team & password lifecycle', async () => {

@@ -354,10 +354,10 @@ export async function verifyEmailDeliverability(
   if (smtpVerdict === 'DELIVERABLE' || smtpVerdict === 'INVALID') return smtpVerdict;
 
   // 2. AIsa Unified Gateway ONLY (pay-per-result, $0 on unknown; no standalone official keys)
-  if (aisaKey && !isAisaInBalanceCooldown()) {
+  if (aisaKey && !isAisaInBalanceCooldown(aisaKey)) {
     const aisaV = await aisaVerifyEmail(pool, workspaceId, aisaKey, clean);
     if (aisaV.ok && aisaV.parsed?.status) return aisaV.parsed.status;
-    if (!isAisaInBalanceCooldown()) {
+    if (!isAisaInBalanceCooldown(aisaKey)) {
       const aisaMv = await aisaMillionVerifierVerify(pool, workspaceId, aisaKey, clean);
       if (aisaMv.ok && aisaMv.status) return aisaMv.status;
     }
@@ -1401,7 +1401,7 @@ async function tryAisaContactWaterfall(
   targetTitles: string[],
   aisaKey: string,
 ): Promise<{ attempted: boolean; foundCount: number; deliverableCount: number; usedApollo: boolean; usedHunter: boolean }> {
-  if (!aisaKey || !domain || isAisaInBalanceCooldown()) {
+  if (!aisaKey || !domain || isAisaInBalanceCooldown(aisaKey)) {
     return { attempted: false, foundCount: 0, deliverableCount: 0, usedApollo: false, usedHunter: false };
   }
 
@@ -1473,7 +1473,7 @@ async function tryAisaContactWaterfall(
     }
 
     // 2. FullEnrich 15+ source waterfall via AIsa ($0 on miss; high hit rate on LinkedIn URL / SMB DTC)
-    if (!isAisaInBalanceCooldown() && (input.linkedinUrl || hasTwoNames)) {
+    if (!isAisaInBalanceCooldown(aisaKey) && (input.linkedinUrl || hasTwoNames)) {
       const fe = await aisaFullEnrichWorkEmail(pool, workspaceId, aisaKey, {
         firstName,
         lastName,
@@ -1498,7 +1498,7 @@ async function tryAisaContactWaterfall(
     }
 
     // 3. Findymail via AIsa (high-precision low-bounce fallback when full name + domain are available)
-    if (!isAisaInBalanceCooldown() && hasTwoNames && domain) {
+    if (!isAisaInBalanceCooldown(aisaKey) && hasTwoNames && domain) {
       const fm = await aisaFindymailSearchName(pool, workspaceId, aisaKey, {
         fullName: cleanName,
         companyDomain: domain,
@@ -1523,7 +1523,7 @@ async function tryAisaContactWaterfall(
   };
 
   for (const c of candidates.rows) {
-    if (isAisaInBalanceCooldown()) break;
+    if (isAisaInBalanceCooldown(aisaKey)) break;
     const parts = c.full_name.trim().split(/\s+/);
     if (parts.length < 2 && !c.linkedin_url) continue;
     attempted = true;
@@ -1554,7 +1554,7 @@ async function tryAisaContactWaterfall(
   }
 
   // Step B: If still < 2 verified exec emails, search Apollo via AIsa and unlock matching decision makers via post_apollo_people_match
-  if (!isAisaInBalanceCooldown() && (await countVerifiedExecEmails(pool, workspaceId, brandId)) < 2) {
+  if (!isAisaInBalanceCooldown(aisaKey) && (await countVerifiedExecEmails(pool, workspaceId, brandId)) < 2) {
     attempted = true;
     const apolloRes = await aisaApolloPeopleSearch(pool, workspaceId, aisaKey, domain, targetTitles);
     if (apolloRes.ok) {
@@ -1577,7 +1577,7 @@ async function tryAisaContactWaterfall(
         });
 
       for (const p of rankedPeople.slice(0, 3)) {
-        if (isAisaInBalanceCooldown()) break;
+        if (isAisaInBalanceCooldown(aisaKey)) break;
         const prelimRole = mapTitleToSeniority(p.title || '');
         if (prelimRole === 'OTHER_IRRELEVANT') continue;
 
@@ -1670,7 +1670,7 @@ async function tryAisaContactWaterfall(
   }
 
   // Step C: If still 0 verified exec emails, try Hunter domain search via AIsa (executive/senior first)
-  if (!isAisaInBalanceCooldown() && (await countVerifiedExecEmails(pool, workspaceId, brandId)) === 0) {
+  if (!isAisaInBalanceCooldown(aisaKey) && (await countVerifiedExecEmails(pool, workspaceId, brandId)) === 0) {
     attempted = true;
     const hunterRes = await aisaHunterDomainSearch(pool, workspaceId, aisaKey, domain);
     if (hunterRes.ok) {
@@ -1887,7 +1887,7 @@ export async function runPeopleWaterfallForBrand(
       let conf = finalStatus === 'DELIVERABLE' ? 92 : finalStatus === 'CATCH_ALL' ? 62 : finalStatus === 'INVALID' ? 0 : 65;
 
       // Escalate Catch-All / uncertain mailboxes strictly via AIsa Unified Gateway (verify_email -> AIsa MillionVerifier)
-      if ((finalStatus === 'CATCH_ALL' || finalStatus === 'MX_VALID') && aisaKey && !isAisaInBalanceCooldown()) {
+      if ((finalStatus === 'CATCH_ALL' || finalStatus === 'MX_VALID') && aisaKey && !isAisaInBalanceCooldown(aisaKey)) {
         const aisaV = await aisaVerifyEmail(pool, workspaceId, aisaKey, row.email);
         if (aisaV.ok && aisaV.parsed?.status) {
           usedAisa = true;
@@ -1921,7 +1921,7 @@ export async function runPeopleWaterfallForBrand(
   verifiedNow = await countVerifiedExecEmails(pool, workspaceId, brand.id);
 
   // STAGE 2 (AISA UNIFIED GATEWAY ONLY — pay-per-result, $0 on miss; stops immediately once >= 2 verified exist):
-  if (verifiedNow < 2 && cleanBrandDomain && aisaKey && !isAisaInBalanceCooldown()) {
+  if (verifiedNow < 2 && cleanBrandDomain && aisaKey && !isAisaInBalanceCooldown(aisaKey)) {
     const aisaRes = await tryAisaContactWaterfall(
       pool,
       workspaceId,
@@ -2029,10 +2029,10 @@ export async function runPeopleWaterfallForBrand(
             if (verifiedNow >= 2) break;
           }
         }
-      } else if (aisaKey && !isAisaInBalanceCooldown() && learnedPattern && (await canSpendBudget(pool, workspaceId, 0.02))) {
+      } else if (aisaKey && !isAisaInBalanceCooldown(aisaKey) && learnedPattern && (await canSpendBudget(pool, workspaceId, 0.02))) {
         // On Catch-All domains where we learned the company's exact naming pattern, test the top pattern with AIsa FIRST
         for (const exec of namedWithoutEmail.rows) {
-          if (isAisaInBalanceCooldown()) break;
+          if (isAisaInBalanceCooldown(aisaKey)) break;
           const topCand = formatEmailForPattern(exec.full_name, cleanBrandDomain, learnedPattern);
           if (!topCand || isCustomerSupportEmail(topCand)) continue;
           const aisaV = await aisaVerifyEmail(pool, workspaceId, aisaKey, topCand);
@@ -2057,11 +2057,11 @@ export async function runPeopleWaterfallForBrand(
             if (verifiedNow >= 2) break;
           }
         }
-      } else if (!domainCatchAll && aisaKey && !isAisaInBalanceCooldown() && (await canSpendBudget(pool, workspaceId, 0.02))) {
+      } else if (!domainCatchAll && aisaKey && !isAisaInBalanceCooldown(aisaKey) && (await canSpendBudget(pool, workspaceId, 0.02))) {
         const mxOk = await checkDomainHasMx(cleanBrandDomain);
         if (mxOk) {
           for (const exec of namedWithoutEmail.rows) {
-            if (domainCatchAll || isAisaInBalanceCooldown()) break;
+            if (domainCatchAll || isAisaInBalanceCooldown(aisaKey)) break;
             const result = await inferVerifiedExecutiveEmail(exec.full_name, cleanBrandDomain, {
               hasMx: async () => true,
               preferredPattern: learnedPattern,
@@ -2189,7 +2189,7 @@ export async function verifyOpportunityContacts(
   const meta = brandRow.metadata || {};
 
   let method: OpportunityContactVerificationReport['method'] =
-    aisaKey && !isAisaInBalanceCooldown() ? 'AISA_VERIFY' : 'DNS_MX';
+    aisaKey && !isAisaInBalanceCooldown(aisaKey) ? 'AISA_VERIFY' : 'DNS_MX';
   let checkedEmails = 0;
   let deliverable = 0;
   let catchAll = 0;
@@ -2256,7 +2256,7 @@ export async function verifyOpportunityContacts(
               : 'DNS MX 有效';
       let conf = st === 'DELIVERABLE' ? 92 : st === 'CATCH_ALL' ? 60 : st === 'INVALID' ? 0 : 65;
 
-      if ((st === 'CATCH_ALL' || st === 'MX_VALID') && aisaKey && !isAisaInBalanceCooldown()) {
+      if ((st === 'CATCH_ALL' || st === 'MX_VALID') && aisaKey && !isAisaInBalanceCooldown(aisaKey)) {
         const aisaV = await aisaVerifyEmail(pool, workspaceId, aisaKey, c.email);
         if (aisaV.ok && aisaV.parsed?.status) {
           method = 'AISA_VERIFY';
@@ -2276,7 +2276,7 @@ export async function verifyOpportunityContacts(
         if (
           st === 'CATCH_ALL' &&
           c.seniority_role !== 'OTHER_IRRELEVANT' &&
-          !isAisaInBalanceCooldown()
+          !isAisaInBalanceCooldown(aisaKey)
         ) {
           const scrubby = await aisaScrubbyVerifyEmail(pool, workspaceId, aisaKey, c.email);
           if (scrubby.ok && scrubby.parsed?.status && scrubby.parsed.status !== 'CATCH_ALL') {
@@ -2365,9 +2365,9 @@ export async function verifyOpportunityContacts(
           deliverable++;
         }
       }
-    } else if (aisaKey && !isAisaInBalanceCooldown() && learnedPattern && (await canSpendBudget(pool, workspaceId, 0.02))) {
+    } else if (aisaKey && !isAisaInBalanceCooldown(aisaKey) && learnedPattern && (await canSpendBudget(pool, workspaceId, 0.02))) {
       for (const exec of namedMissingEmail) {
-        if (isAisaInBalanceCooldown()) break;
+        if (isAisaInBalanceCooldown(aisaKey)) break;
         const topCand = formatEmailForPattern(exec.full_name, brandDomain, learnedPattern);
         if (!topCand || isCustomerSupportEmail(topCand)) continue;
         const aisaV = await aisaVerifyEmail(pool, workspaceId, aisaKey, topCand);
@@ -2389,11 +2389,11 @@ export async function verifyOpportunityContacts(
           deliverable++;
         }
       }
-    } else if (!domainCatchAll && aisaKey && !isAisaInBalanceCooldown() && (await canSpendBudget(pool, workspaceId, 0.02))) {
+    } else if (!domainCatchAll && aisaKey && !isAisaInBalanceCooldown(aisaKey) && (await canSpendBudget(pool, workspaceId, 0.02))) {
       const mxOk = await checkDomainHasMx(brandDomain);
       if (mxOk) {
         for (const exec of namedMissingEmail) {
-          if (domainCatchAll || isAisaInBalanceCooldown()) break;
+          if (domainCatchAll || isAisaInBalanceCooldown(aisaKey)) break;
           const res = await inferVerifiedExecutiveEmail(exec.full_name, brandDomain, {
             hasMx: async () => true,
             preferredPattern: learnedPattern,

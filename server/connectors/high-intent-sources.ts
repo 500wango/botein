@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import { mapWithConcurrency } from '../lib/concurrency.ts';
+import { scanCandidates } from '../lib/discovery.ts';
 import {
   cleanDisplayBrandName,
   detectCategoriesFromText,
@@ -318,7 +318,7 @@ export async function runMetaAdLibraryRadar(
     `SELECT b.id, b.canonical_name, b.normalized_domain, b.icp_segment
      FROM opportunities o
      JOIN brands b ON b.id = o.brand_id
-     WHERE o.workspace_id = $1
+     WHERE o.workspace_id = $1 AND o.status <> 'DISQUALIFIED'
        AND b.icp_segment IN ('A1_NATIVE', 'A2_ADJACENT')
        AND NOT EXISTS (
          SELECT 1 FROM commercial_signals s
@@ -447,12 +447,12 @@ export async function runHiringIntentRadar(
   pool: pg.Pool,
   workspaceId: string,
   maxLeads = 14,
-): Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const errors: string[] = [];
   const brandIds: string[] = [];
   const seen = new Set<string>();
   let discovered = 0;
-  let qualified = 0;
+  const candidates: { parsed: HiringIntentHitParsed; hit: { title: string; content: string }; key: string }[] = [];
   let excludedGiants = 0;
 
   const discoveryQueries = [
@@ -466,7 +466,7 @@ export async function runHiringIntentRadar(
     `SELECT b.id, b.canonical_name, b.normalized_domain
      FROM opportunities o
      JOIN brands b ON b.id = o.brand_id
-     WHERE o.workspace_id = $1 AND b.icp_segment IN ('A1_NATIVE', 'A2_ADJACENT')
+     WHERE o.workspace_id = $1 AND o.status <> 'DISQUALIFIED' AND b.icp_segment IN ('A1_NATIVE', 'A2_ADJACENT')
        AND NOT EXISTS (SELECT 1 FROM commercial_signals s WHERE s.workspace_id = $1 AND s.brand_id = b.id AND s.signal_type = 'HIRING_SUPPLY_CHAIN')
      ORDER BY o.total_score DESC LIMIT 5`,
     [workspaceId],
@@ -495,7 +495,6 @@ export async function runHiringIntentRadar(
           sourceUrl: parsed.canonicalUrl,
           dedupKey: `hiring:${b.id}:${parsed.roleTitle.toLowerCase().slice(0, 40)}`,
         });
-        qualified++;
         brandIds.push(b.id);
         break;
       }
@@ -505,11 +504,9 @@ export async function runHiringIntentRadar(
   }
 
   for (const q of discoveryQueries) {
-    if (brandIds.length >= maxLeads) break;
     try {
       const hits = await searchSearxng(q, 8);
       for (const hit of hits) {
-        if (brandIds.length >= maxLeads) break;
         const parsed = parseHiringIntentHit(hit);
         if (!parsed) continue;
         const key = parsed.companyName.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -528,64 +525,76 @@ export async function runHiringIntentRadar(
           continue;
         }
 
-        const resolved = await resolveEntityWebsiteAndLinkedin(parsed.companyName, 'home care cleaning fragrance brand');
-        let brandId = '';
-        if (resolved.domain) {
-          const probed = await probeStorefrontDomain(pool, workspaceId, resolved.domain, {
-            discoverySource: 'HIRING_INTENT_RADAR',
-            hintBrandName: parsed.companyName,
-          }).catch(() => null);
-          if (probed?.excludedGiant) {
-            excludedGiants++;
-            continue;
-          }
-          if (probed) brandId = probed.brandId;
-        }
-
-        // Only fall back to creating a brand without storefront confirmation when explicit cleaning/laundry category terms appear
-        const cats = detectCategoriesFromText(`${hit.title} ${hit.content}`);
-        if (!brandId && cats.length === 0) {
-          continue;
-        }
-        if (!brandId) {
-          const up = await upsertBrandEntity(pool, workspaceId, {
-            canonicalName: parsed.companyName,
-            domain: resolved.domain,
-            website: resolved.website,
-            linkedinUrl: resolved.linkedinUrl,
-            icpSegment: 'A1_NATIVE',
-            categories: cats,
-            discoverySource: 'HIRING_INTENT_RADAR',
-          });
-          if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(up.icpSegment)) {
-            excludedGiants++;
-            continue;
-          }
-          brandId = up.id;
-        }
-
-        await upsertSignal(pool, workspaceId, brandId, {
-          signalType: 'HIRING_SUPPLY_CHAIN',
-          trustTier: 'STRUCTURED_FACT',
-          severityScore: 23,
-          sampleSize: 1,
-          headline: `正在招聘供应链/包装岗位「${parsed.roleTitle}」(${parsed.atsPlatform})，强烈扩产/换厂信号`,
-          summary: `${parsed.companyName} 正在招聘「${parsed.roleTitle}」，说明供应链与包材团队正在扩张，是 OEM/ODM 工厂建联的高意向窗口。`,
-          verbatimQuotes: [{ quote: `[${parsed.atsPlatform}] ${parsed.companyName}: ${parsed.roleTitle} | ${hit.content.slice(0, 180)}`, url: parsed.canonicalUrl }],
-          sourceConnectorType: 'HIRING_INTENT_RADAR',
-          sourceUrl: parsed.canonicalUrl,
-          dedupKey: `hiring:${key}:${parsed.roleTitle.toLowerCase().slice(0, 40)}`,
-        });
-
-        qualified++;
-        brandIds.push(brandId);
+        candidates.push({ parsed, hit, key });
       }
     } catch (e) {
       errors.push(`Hiring query: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 
-  return { discovered, qualified, excludedGiants, brandIds, errors };
+  const batch = await scanCandidates(pool, workspaceId, 'HIRING_INTENT_RADAR', candidates, maxLeads, errors,
+    ({ parsed }) => ({ key: parsed.canonicalUrl, name: parsed.companyName }),
+    async ({ parsed, hit, key }) => {
+      const resolved = await resolveEntityWebsiteAndLinkedin(parsed.companyName, 'home care cleaning fragrance brand');
+      let brandId = '';
+      let created = false;
+      if (resolved.domain) {
+        const probed = await probeStorefrontDomain(pool, workspaceId, resolved.domain, {
+          discoverySource: 'HIRING_INTENT_RADAR',
+          hintBrandName: parsed.companyName,
+        });
+        if (probed?.excludedGiant) {
+          excludedGiants++;
+          return;
+        }
+        if (probed) {
+          if (probed.icpSegment === 'REJECTED') return;
+          brandId = probed.brandId;
+          created = probed.created;
+        }
+      }
+
+      // Only fall back to creating a brand without storefront confirmation when explicit cleaning/laundry category terms appear
+      const cats = detectCategoriesFromText(`${hit.title} ${hit.content}`);
+      if (!brandId && cats.length === 0) {
+        return;
+      }
+      if (!brandId) {
+        const up = await upsertBrandEntity(pool, workspaceId, {
+          canonicalName: parsed.companyName,
+          domain: resolved.domain,
+          website: resolved.website,
+          linkedinUrl: resolved.linkedinUrl,
+          icpSegment: 'A1_NATIVE',
+          categories: cats,
+          discoverySource: 'HIRING_INTENT_RADAR',
+        });
+        if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(up.icpSegment)) {
+          excludedGiants++;
+          return;
+        }
+        brandId = up.id;
+        created = up.created;
+      }
+
+      await upsertSignal(pool, workspaceId, brandId, {
+        signalType: 'HIRING_SUPPLY_CHAIN',
+        trustTier: 'STRUCTURED_FACT',
+        severityScore: 23,
+        sampleSize: 1,
+        headline: `正在招聘供应链/包装岗位「${parsed.roleTitle}」(${parsed.atsPlatform})，强烈扩产/换厂信号`,
+        summary: `${parsed.companyName} 正在招聘「${parsed.roleTitle}」，说明供应链与包材团队正在扩张，是 OEM/ODM 工厂建联的高意向窗口。`,
+        verbatimQuotes: [{ quote: `[${parsed.atsPlatform}] ${parsed.companyName}: ${parsed.roleTitle} | ${hit.content.slice(0, 180)}`, url: parsed.canonicalUrl }],
+        sourceConnectorType: 'HIRING_INTENT_RADAR',
+        sourceUrl: parsed.canonicalUrl,
+        dedupKey: `hiring:${key}:${parsed.roleTitle.toLowerCase().slice(0, 40)}`,
+      });
+
+      return { id: brandId, created };
+    });
+  batch.filtered += discovered - candidates.length - brandIds.length;
+  batch.brandIds.push(...brandIds);
+  return { ...batch, discovered, qualified: batch.brandIds.length, excludedGiants, errors };
 }
 
 // ============================================================================
@@ -674,9 +683,8 @@ export async function runTradeShowAndNewReleasesSync(
   pool: pg.Pool,
   workspaceId: string,
   maxLeads = 16,
-): Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const errors: string[] = [];
-  const brandIds: string[] = [];
   const candidates: TradeShowOrNewReleaseParsed[] = [];
   let excludedGiants = 0;
 
@@ -753,26 +761,30 @@ export async function runTradeShowAndNewReleasesSync(
     seen.add(key);
     uniqueCands.push({ ...cand, key });
   }
-  let qualified = 0;
 
-  await mapWithConcurrency(uniqueCands.slice(0, maxLeads * 2), 4, async (cand) => {
-    if (brandIds.length >= maxLeads) return;
-    const key = cand.key;
-
-    try {
+  const preFiltered = excludedGiants;
+  const batch = await scanCandidates(pool, workspaceId, 'TRADE_SHOW_NEW_RELEASES',
+    uniqueCands, maxLeads, errors,
+    cand => ({ key: `${cand.key}:${cand.asin || cand.sourceUrl}`, name: cand.brandName }),
+    async (cand) => {
+      const key = cand.key;
       const resolved = await resolveEntityWebsiteAndLinkedin(cand.brandName, 'laundry home care fragrance');
-      if (brandIds.length >= maxLeads) return;
       let brandId = '';
+      let created = false;
       if (resolved.domain) {
         const probed = await probeStorefrontDomain(pool, workspaceId, resolved.domain, {
           discoverySource: 'TRADE_SHOW_NEW_RELEASES',
           hintBrandName: cand.brandName,
-        }).catch(() => null);
+        });
         if (probed?.excludedGiant) {
           excludedGiants++;
           return;
         }
-        if (probed) brandId = probed.brandId;
+        if (probed) {
+          if (probed.icpSegment === 'REJECTED') return;
+          brandId = probed.brandId;
+          created = probed.created;
+        }
       }
 
       const cats = detectCategoriesFromText(cand.snippet);
@@ -793,6 +805,7 @@ export async function runTradeShowAndNewReleasesSync(
           return;
         }
         brandId = up.id;
+        created = up.created;
       }
 
       if (cand.asin) {
@@ -824,16 +837,11 @@ export async function runTradeShowAndNewReleasesSync(
         dedupKey: `tsnr:${cand.signalType.toLowerCase()}:${key}`,
       });
 
-      if (brandIds.length < maxLeads) {
-        qualified++;
-        brandIds.push(brandId);
-      }
-    } catch (e) {
-      errors.push(`${cand.brandName}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  });
+      return { id: brandId, created };
+    });
 
-  return { discovered: candidates.length, qualified, excludedGiants, brandIds, errors };
+  batch.filtered += preFiltered;
+  return { ...batch, discovered: candidates.length, qualified: batch.brandIds.length, excludedGiants, errors };
 }
 
 // ============================================================================
@@ -922,9 +930,8 @@ export async function runCpscRecallMonitorSync(
   pool: pg.Pool,
   workspaceId: string,
   maxLeads = 14,
-): Promise<{ discovered: number; qualified: number; excludedGiants: number; brandIds: string[]; errors: string[] }> {
+) {
   const errors: string[] = [];
-  const brandIds: string[] = [];
   const parsedLeads: ParsedCpscRecallLead[] = [];
   let excludedGiants = 0;
 
@@ -991,26 +998,29 @@ export async function runCpscRecallMonitorSync(
     seenBrands.add(key);
     uniqueLeads.push({ ...lead, key });
   }
-  let qualified = 0;
 
-  await mapWithConcurrency(uniqueLeads.slice(0, maxLeads * 2), 4, async (lead) => {
-    if (brandIds.length >= maxLeads) return;
-    const key = lead.key;
-
-    try {
+  const batch = await scanCandidates(pool, workspaceId, 'CPSC_RECALL_MONITOR',
+    uniqueLeads, maxLeads, errors,
+    lead => ({ key: `${lead.key}:${lead.recallNumber || lead.sourceUrl}`, name: lead.brandName }),
+    async (lead) => {
+      const key = lead.key;
       const resolved = await resolveEntityWebsiteAndLinkedin(lead.brandName, 'laundry detergent cleaning');
-      if (brandIds.length >= maxLeads) return;
       let brandId = '';
+      let created = false;
       if (resolved.domain) {
         const probed = await probeStorefrontDomain(pool, workspaceId, resolved.domain, {
           discoverySource: 'CPSC_RECALL_MONITOR',
           hintBrandName: lead.brandName,
-        }).catch(() => null);
+        });
         if (probed?.excludedGiant) {
           excludedGiants++;
           return;
         }
-        if (probed) brandId = probed.brandId;
+        if (probed) {
+          if (probed.icpSegment === 'REJECTED') return;
+          brandId = probed.brandId;
+          created = probed.created;
+        }
       }
 
       const cats = detectCategoriesFromText(`${lead.title} ${lead.hazardSummary}`);
@@ -1030,6 +1040,7 @@ export async function runCpscRecallMonitorSync(
           return;
         }
         brandId = up.id;
+        created = up.created;
       }
 
       await upsertSignal(pool, workspaceId, brandId, {
@@ -1050,14 +1061,8 @@ export async function runCpscRecallMonitorSync(
         dedupKey: `cpsc:${lead.recallNumber}:${key}`,
       });
 
-      if (brandIds.length < maxLeads) {
-        qualified++;
-        brandIds.push(brandId);
-      }
-    } catch (e) {
-      errors.push(`${lead.brandName}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  });
+      return { id: brandId, created };
+    });
 
-  return { discovered: parsedLeads.length, qualified, excludedGiants, brandIds, errors };
+  return { ...batch, discovered: parsedLeads.length, qualified: batch.brandIds.length, excludedGiants, errors };
 }
