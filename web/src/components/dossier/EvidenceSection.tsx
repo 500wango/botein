@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { ArrowSquareOut } from '@phosphor-icons/react';
+import { ArrowSquareOut } from '@phosphor-icons/react/ArrowSquareOut';
 import { CATEGORY_ZH, SIGNAL_ZH, type BattlecardDetail } from '../../api';
 
 interface EvidenceSectionProps {
@@ -17,7 +17,7 @@ export const EvidenceSection = memo(function EvidenceSection({
     <div className="evidence-col">
       <div className="sec-head">
         <h2 className="sec-title">证据链</h2>
-        <span className="sec-meta">{signals.length} 条信号 · 均可回到原文</span>
+        <span className="sec-meta">{signals.length} 条信号</span>
       </div>
 
       {signals.length === 0 ? (
@@ -34,7 +34,7 @@ export const EvidenceSection = memo(function EvidenceSection({
                 </span>
                 <span className={`trust ${isFact ? 'fact' : 'agg'}`}>
                   <i className="dot" />
-                  {isFact ? '结构化事实' : `聚合信号 · 抽样 ${sig.sample_size} 条`}
+                  {isFact ? '结构化事实' : sig.trust_tier === 'INFERRED_HYPOTHESIS' ? '待核实线索' : `聚合信号 · 抽样 ${sig.sample_size} 条`}
                 </span>
                 <span className="sig-date">
                   {new Date(sig.observed_at).toLocaleDateString('zh-CN')}
@@ -74,7 +74,7 @@ export const EvidenceSection = memo(function EvidenceSection({
 
       <section className="skus">
         <div className="sec-head">
-          <h2 className="sec-title">货架实测</h2>
+          <h2 className="sec-title">货架与产品名录</h2>
           <span className="sec-meta">{skus.length} 个 SKU · 结构化抓取</span>
         </div>
         {skus.length === 0 ? (
@@ -113,10 +113,10 @@ export const EvidenceSection = memo(function EvidenceSection({
                       {sku.price_per_unit ? `$${Number(sku.price_per_unit).toFixed(2)}` : '—'}
                     </td>
                     <td>
-                      <span className={`stock ${sku.in_stock ? 'in' : 'out'}`}>
+                      {sku.channel === 'EPA_REGISTRY' ? '名录在册' : <span className={`stock ${sku.in_stock ? 'in' : 'out'}`}>
                         <i className="dot" />
                         {sku.in_stock ? '有货' : '缺货'}
-                      </span>
+                      </span>}
                     </td>
                   </tr>
                 ))}
@@ -130,26 +130,26 @@ export const EvidenceSection = memo(function EvidenceSection({
         <div className="sec-head">
           <h2 className="sec-title">供应链与合规背景核验</h2>
           <span className="sec-meta">
-            {shipments.length > 0 ? `${shipments.length} 票海运记录` : '已自动核验'}
+            {shipments.length > 0 ? `${shipments.length} 票海运记录` : '暂无提单'}
           </span>
         </div>
         {shipments.length === 0 ? (
           <p className="supply-muted">
-            已通过全自动零售货架与官网 /pages/faq · /about 无自建工厂深度核验（纯品牌/渠道采购方，无需人工补充海关表）。
+            尚无可核对的进口提单，是否自有工厂或委托生产仍需核实。
           </p>
         ) : (
           <div className="ship-list">
             {shipments.slice(0, 8).map((sh) => (
               <div key={sh.id} className="ship-row">
                 <div className="ship-top">
-                  <span>{sh.shipper_raw}</span>
+                  <span>{sh.shipper_raw || '发货方未知'}</span>
                   <span className={`tag ${sh.shipper_type === 'TRADING_CO' ? 'tag-ochre' : ''}`}>
-                    {sh.shipper_type === 'TRADING_CO' ? '外贸中间商' : sh.shipper_type === 'FACTORY' ? '生产工厂' : '海外供方'}
+                    {sh.shipper_type === 'TRADING_CO' ? '疑似贸易商' : sh.shipper_type === 'FACTORY' ? '疑似工厂' : '其他发货方'}
                   </span>
                 </div>
                 <div className="ship-meta">
-                  <span>HS {sh.hs_code || '3402'} · {Number(sh.teu_count).toFixed(1)} TEU</span>
-                  <span>{sh.arrival_date || '近期'}</span>
+                  <span>HS {sh.hs_code || '未知'} · {sh.teu_count == null ? '柜量未知' : `${Number(sh.teu_count)} TEU`}</span>
+                  <span>{sh.arrival_date || '到港日期未知'}</span>
                 </div>
               </div>
             ))}

@@ -1,5 +1,5 @@
-import { ensureSchemaAndSeed } from './migrate.ts';
-import { closePool, getPool } from './pool.ts';
+import { DEFAULT_WORKSPACE_SLUG, ensureSchemaAndSeed } from './migrate.ts';
+import { closePool, getPool, withTransaction } from './pool.ts';
 import {
   classifyEmailAddress,
   cleanCanonicalBrandName,
@@ -36,6 +36,37 @@ async function main() {
 
   const pool = getPool();
   try {
+    // This path is for a migrated database. Do not run seed/cleanup, paid enrichment, or draft generation.
+    const dryRun = process.argv.includes('--dry-run');
+    if (dryRun || process.argv.includes('--scores-only')) {
+      if (deepClean || refreshPitches || verifyContacts) throw new Error('仅重算评分不能同时执行清理、联系人核验或重写草稿');
+      const result = await withTransaction(pool, async client => {
+        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        if (dryRun) await client.query('SAVEPOINT preview');
+        const { rows } = await client.query<{ workspace_id: string; brand_id: string; status: string }>(
+          `SELECT o.workspace_id, o.brand_id, o.status FROM opportunities o
+           JOIN workspaces w ON w.id = o.workspace_id JOIN brands b ON b.workspace_id = w.id AND b.id = o.brand_id
+           WHERE w.slug = $1 AND o.status IN ('READY_FOR_BATTLE','HIGH_FIT_NEEDS_CONTACT','WATCHLIST')
+             AND b.icp_segment NOT IN ('EXCLUDED_GIANT','SELF_MANUFACTURER','REJECTED') ORDER BY o.id`,
+          [DEFAULT_WORKSPACE_SLUG],
+        );
+        const transitions: Record<string, number> = {};
+        for (const row of rows) {
+          const score = await recalculateBrandOpportunity(client, row.workspace_id, row.brand_id);
+          if (!score) throw new Error('商机状态异常，已中止重算');
+          const key = `${row.status} -> ${score.targetStatus}`;
+          transitions[key] = (transitions[key] || 0) + 1;
+        }
+        const review = await client.query(
+          `SELECT channel, count(*)::int AS drafts FROM drafts_needing_review r
+           JOIN workspaces w ON w.id = r.workspace_id WHERE w.slug = $1 GROUP BY channel`, [DEFAULT_WORKSPACE_SLUG],
+        );
+        if (dryRun) await client.query('ROLLBACK TO SAVEPOINT preview');
+        return { dryRun, scored: rows.length, transitions, needsReview: review.rows };
+      });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
     const { workspaceId } = await ensureSchemaAndSeed(pool);
 
     const brands = await pool.query<{

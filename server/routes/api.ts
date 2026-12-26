@@ -253,9 +253,9 @@ export async function handleApiRequest(
     // Auth endpoints
     if (route === '/auth/session' && method === 'GET') {
       const actor = await resolveSession(pool, req);
-      const userCount = Number((await pool.query<{ n: string }>('SELECT count(*) AS n FROM users')).rows[0].n);
       if (!actor) {
-        json(res, 200, { authenticated: false, needsSetup: userCount === 0 });
+        const users = await pool.query('SELECT 1 FROM users LIMIT 1');
+        json(res, 200, { authenticated: false, needsSetup: users.rowCount === 0 });
         return true;
       }
       const ws = (
@@ -580,6 +580,7 @@ export async function handleApiRequest(
 
       const { whereSql, params } = buildOpportunitiesFilter(wsId, filters);
 
+      // Project display-only lookups after sorting and limiting, not once per matching brand.
       const sql = `
         SELECT
           o.id, o.brand_id, o.primary_category, o.recommended_categories, o.total_score,
@@ -592,10 +593,15 @@ export async function handleApiRequest(
           bmr.raw_rank AS local_market_rank,
           bmr.challenger_rank AS local_challenger_rank,
           bmr.local_origin_status AS local_origin_status,
-          COALESCE(sku_agg.cnt, 0)::int AS sku_count,
-          COALESCE(ship_agg.cnt, 0)::int AS shipment_count,
-          bc.deliverability AS best_contact_status,
-          ts.signal_type AS top_signal_type
+          (SELECT count(*)::int FROM dossier_skus k WHERE k.brand_id = b.id AND k.workspace_id = o.workspace_id) AS sku_count,
+          (SELECT count(*)::int FROM reported_shipments cs WHERE cs.brand_id = b.id AND cs.workspace_id = o.workspace_id) AS shipment_count,
+          (SELECT c.deliverability FROM eligible_contacts c
+           WHERE c.brand_id = b.id AND c.workspace_id = o.workspace_id AND c.preferred_email
+           ORDER BY (c.tenure_status = 'ACTIVE_CONFIRMED') DESC, (c.deliverability = 'DELIVERABLE') DESC, c.confidence_score DESC
+           LIMIT 1) AS best_contact_status,
+          (SELECT s.signal_type FROM dossier_signals s
+           WHERE s.brand_id = b.id AND s.workspace_id = o.workspace_id
+           ORDER BY s.severity_score DESC LIMIT 1) AS top_signal_type
         FROM opportunities o
         JOIN brands b ON b.id = o.brand_id AND b.workspace_id = o.workspace_id
         LEFT JOIN factory_solution_cards sc ON sc.id = o.matched_solution_card_id
@@ -606,31 +612,6 @@ export async function handleApiRequest(
           ORDER BY r.raw_rank ASC
           LIMIT 1
         ) bmr ON TRUE
-        LEFT JOIN LATERAL (
-          SELECT count(*)::int AS cnt FROM brand_skus k WHERE k.brand_id = b.id
-        ) sku_agg ON TRUE
-        LEFT JOIN LATERAL (
-          SELECT count(*)::int AS cnt FROM customs_shipments cs WHERE cs.brand_id = b.id
-        ) ship_agg ON TRUE
-        LEFT JOIN LATERAL (
-          SELECT c.deliverability
-          FROM contacts c
-          WHERE c.brand_id = b.id
-            AND COALESCE(c.rejected_by_user, FALSE) = FALSE
-            AND c.deliverability NOT IN ('INVALID','CS_BLOCKED')
-            AND c.seniority_role <> 'OTHER_IRRELEVANT'
-          ORDER BY (c.deliverability='DELIVERABLE') DESC,
-                   (c.seniority_role IN ('FOUNDER','OPS_SUPPLY_CHAIN','SOURCING','PRODUCT_DEV','BUYER')) DESC,
-                   (c.email <> '') DESC
-          LIMIT 1
-        ) bc ON TRUE
-        LEFT JOIN LATERAL (
-          SELECT s.signal_type
-          FROM commercial_signals s
-          WHERE s.brand_id = b.id
-          ORDER BY s.severity_score DESC
-          LIMIT 1
-        ) ts ON TRUE
         WHERE ${whereSql}
         ORDER BY ${orderBySql}
         LIMIT 120`;
@@ -734,26 +715,23 @@ export async function handleApiRequest(
         senderRes,
       ] = await Promise.all([
         pool.query('SELECT * FROM brands WHERE id = $1 AND workspace_id = $2', [opp.brand_id, wsId]),
-        pool.query('SELECT * FROM brand_skus WHERE brand_id = $1 AND workspace_id = $2 ORDER BY observed_at DESC', [opp.brand_id, wsId]),
-        pool.query('SELECT * FROM customs_shipments WHERE brand_id = $1 AND workspace_id = $2 ORDER BY arrival_date DESC NULLS LAST', [opp.brand_id, wsId]),
-        pool.query('SELECT * FROM commercial_signals WHERE brand_id = $1 AND workspace_id = $2 ORDER BY severity_score DESC, observed_at DESC', [opp.brand_id, wsId]),
+        pool.query('SELECT * FROM dossier_skus WHERE brand_id = $1 AND workspace_id = $2 ORDER BY observed_at DESC', [opp.brand_id, wsId]),
+        pool.query('SELECT * FROM reported_shipments WHERE brand_id = $1 AND workspace_id = $2 ORDER BY arrival_date DESC NULLS LAST', [opp.brand_id, wsId]),
+        pool.query('SELECT * FROM dossier_signals WHERE brand_id = $1 AND workspace_id = $2 ORDER BY severity_score DESC, observed_at DESC', [opp.brand_id, wsId]),
         pool.query(
-          `SELECT * FROM contacts
-           WHERE brand_id = $1 AND workspace_id = $2
-             AND COALESCE(rejected_by_user, FALSE) = FALSE
+          `SELECT c.*, e.id IS NOT NULL AS eligible, COALESCE(e.preferred_email, FALSE) AS preferred_email
+           FROM contacts c LEFT JOIN eligible_contacts e ON e.id = c.id
+           WHERE c.brand_id = $1 AND c.workspace_id = $2 AND NOT c.rejected_by_user
            ORDER BY
-             (seniority_role = 'OTHER_IRRELEVANT') ASC,
-             (COALESCE(tenure_status, 'UNCONFIRMED') = 'LIKELY_DEPARTED') ASC,
-             (deliverability IN ('INVALID','CS_BLOCKED')) ASC,
-             (deliverability='DELIVERABLE') DESC,
-             (seniority_role IN ('FOUNDER','OPS_SUPPLY_CHAIN','SOURCING','PRODUCT_DEV','BUYER')) DESC,
-             (email <> '') DESC,
-             COALESCE(confidence_score, 50) DESC,
-             created_at ASC`,
+             eligible DESC, preferred_email DESC, (c.tenure_status = 'ACTIVE_CONFIRMED') DESC,
+             (c.deliverability = 'DELIVERABLE') DESC, (c.email <> '') DESC, (c.seniority_role IN ('SOURCING','BUYER')) DESC, (c.linkedin_url <> '') DESC,
+             c.confidence_score DESC, c.created_at ASC`,
           [opp.brand_id, wsId],
         ),
         pool.query(
-          'SELECT * FROM outreach_messages WHERE opportunity_id = $1 AND workspace_id = $2 ORDER BY step_number, channel, sent_at DESC NULLS LAST, created_at DESC',
+          `SELECT m.*, EXISTS (SELECT 1 FROM drafts_needing_review r WHERE r.id = m.id) AS needs_review
+           FROM outreach_messages m WHERE opportunity_id = $1 AND workspace_id = $2
+           ORDER BY step_number, channel, sent_at DESC NULLS LAST, created_at DESC`,
           [oppId, wsId],
         ),
         pool.query(
@@ -832,6 +810,7 @@ export async function handleApiRequest(
         stepNumber: stepNum,
         language: body.language === 'local' ? 'local' : 'en',
       });
+      if (!pitch) throw new HttpError(422, '请检查商机状态并重新选择有效联系人');
       json(res, 200, { ok: true, pitch });
       return true;
     }
@@ -844,6 +823,7 @@ export async function handleApiRequest(
         contactId: body.contact_id || undefined,
         stepNumber: stepNum,
       });
+      if (!pitch) throw new HttpError(422, '请检查商机状态并重新选择有效联系人');
       json(res, 200, { ok: true, pitch });
       return true;
     }
@@ -965,7 +945,7 @@ export async function handleApiRequest(
       const contactId = await upsertContact(pool, wsId, oppRow.brand_id, {
         fullName: String(body.full_name || 'Decision Maker').trim(),
         jobTitle,
-        seniorityRole: mappedRole === 'OTHER_IRRELEVANT' ? 'OPS_SUPPLY_CHAIN' : mappedRole,
+        seniorityRole: jobTitle ? mappedRole : 'GENERIC_FALLBACK',
         email,
         deliverability,
         linkedinUrl: String(body.linkedin_url || '').trim(),

@@ -119,7 +119,7 @@ export interface BattlecardDetail {
     shipper_country: string;
     hs_code: string;
     product_desc: string;
-    teu_count: string;
+    teu_count: string | null;
     arrival_date: string | null;
     source_ref: string;
   }>;
@@ -148,6 +148,8 @@ export interface BattlecardDetail {
     source_url: string;
     confidence_score?: number;
     tenure_status?: string;
+    eligible: boolean;
+    preferred_email: boolean;
     verification_notes?: string;
   }>;
   sender_email: string | null;
@@ -161,6 +163,7 @@ export interface BattlecardDetail {
     body: string;
     fact_citations: Array<{ kind: string; id: string; label: string; excerpt: string }>;
     validation_passed: boolean;
+    needs_review: boolean;
     generation_mode?: 'AI' | 'TEMPLATE_FALLBACK';
     generation_error?: string;
     persona_angle?: string;
@@ -323,33 +326,37 @@ export const SEGMENT_BADGE: Record<string, { label: string; cls: string }> = {
 };
 
 export const SIGNAL_ZH: Record<string, string> = {
+  SOURCING_REQUEST: '官网寻源或询价',
   DISSOLUTION_FAILURE: '冷水不溶差评',
   LEAKAGE: '运输漏液差评',
   CLUMPING: '受潮结块差评',
   PACKAGING_DAMAGE: '包装/童锁差评',
   PERFORMANCE_ODOR: '去污/留香反馈',
   STOCKOUT_DELAY: 'SKU 断货信号',
-  TRADING_CO_IMPORTER: '提单中间商加价',
+  TRADING_CO_IMPORTER: '提单发货方疑似贸易商',
+  CUSTOMS_INDEX_HINT: '海关索引线索',
+  USDA_BIOPREFERRED_HINT: 'USDA 检索线索',
   OEM_IMPORTER: '海关海运进口商',
   TRADEMARK_FILING: '003类新注册商标',
   ADJACENT_EXPANSION: '跨界香氛/护理扩品',
   CATEGORY_GAP: '跨品类扩品缺口',
-  EPA_CERTIFIED: 'EPA 官方认证',
+  EPA_CERTIFIED: 'EPA 产品名录',
   EWG_VERIFIED_CLEAN: 'EWG 环保认证',
   FAIRE_WHOLESALE_BRAND: 'Faire B2B 批发在售',
   CROWDFUNDING_LAUNCH: '众筹新品扩产期',
   FUNDING_EXPANSION: '融资与新品扩张快讯',
-  AD_SCALING_MOMENTUM: 'Meta 广告放量投放',
+  AD_SCALING_MOMENTUM: 'Meta 广告库记录',
   HIRING_SUPPLY_CHAIN: '在招供应链/包装岗',
   TRADE_SHOW_BUYER: 'PLMA/ISSA/NY NOW 展会买方',
   AMAZON_NEW_RELEASE_SURGE: 'Amazon 新品榜飙升',
   COMPLIANCE_RECALL_WINDOW: 'CPSC 召回/童锁合规窗口',
-  EPA_COMMERCIAL_BUYER: 'EPA 商用/分销采购方',
+  EPA_COMMERCIAL_BUYER: 'EPA 名录零售企业',
   CONTRACT_PO_BUYER: 'USASpending 中标采购商',
   SPECIALTY_RETAIL_STOCKED: '精品/商超渠道在售',
   STOREFRONT_ACTIVE_SKU: '独立站在售核验',
   SEC_FORM_D_EXECUTIVE: 'SEC Form D 高管与总部',
-  LOCAL_MARKET_TOP_50: '本国凝珠榜 Top 10–50',
+  LOCAL_MARKET_TOP_50: '凝珠样本综合排名前 50',
+  LOCAL_MARKET_PRESENCE: '凝珠样本上榜',
 };
 
 export const COUNTRY_META: Record<string, { flag: string; nameZh: string; langCode: string; langZh: string }> = {

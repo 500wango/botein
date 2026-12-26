@@ -1,6 +1,6 @@
 import type pg from 'pg';
 import { Semaphore, TtlLruCache } from './concurrency.ts';
-import type { IcpSegment } from './entity-gate.ts';
+import { normalizeCompanyName, type IcpSegment } from './entity-gate.ts';
 
 const wsScoringMetaCache = new TtlLruCache<
   string,
@@ -42,6 +42,39 @@ export interface OpportunityScoreResult {
   targetStatus: string;
   primarySourceAttribution: string;
   factors: ScoreFactor[];
+}
+
+interface ShipmentObservation {
+  shipper_type: string;
+  shipper_raw: string;
+  teu_count: string | null;
+  days_ago: number | null;
+}
+
+// Compare equal arrival windows, never the crawl dates. A new name in a sample is not a supplier switch.
+function describeShipmentChange(rows: ShipmentObservation[]): string {
+  const recent = rows.filter(r => r.days_ago !== null && r.days_ago >= 0 && r.days_ago < 90);
+  const prior = rows.filter(r => r.days_ago !== null && r.days_ago >= 90 && r.days_ago < 180);
+  const days = (group: ShipmentObservation[]) => new Set(group.map(r => r.days_ago)).size;
+  if (days(prior) < 2 || days(recent) < 2) return '';
+  const changes = [`前 90 天 → 近 90 天样本：${prior.length} → ${recent.length} 票`];
+  if ([...prior, ...recent].every(r => r.teu_count !== null)) {
+    const volume = (group: ShipmentObservation[]) => group.reduce((n, r) => n + Number(r.teu_count), 0).toFixed(1);
+    changes.push(`${volume(prior)} → ${volume(recent)} TEU`);
+  }
+  const name = (r: ShipmentObservation) => normalizeCompanyName(r.shipper_raw).replace(/ /g, '');
+  const known = new Set(prior.map(name).filter(Boolean));
+  const seen = new Map<string, number>();
+  for (const r of recent) {
+    const key = name(r);
+    if (r.days_ago === null || key.length < 4 || !['FACTORY', 'TRADING_CO'].includes(r.shipper_type) || known.has(key)) continue;
+    if (known.size && seen.has(key) && seen.get(key) !== r.days_ago) {
+      changes.push(`近 90 天样本新增发货方 ${r.shipper_raw}，合作关系待核实`);
+      break;
+    }
+    seen.set(key, r.days_ago);
+  }
+  return changes.join('；');
 }
 
 export async function recalculateBrandOpportunity(
@@ -90,7 +123,7 @@ export async function recalculateBrandOpportunity(
       review_count: number | null;
     }>(
       `SELECT id, channel, category, title, price_usd, price_per_unit, monthly_bought_badge, bsr_rank, in_stock, review_count
-       FROM brand_skus WHERE workspace_id = $1 AND brand_id = $2 ORDER BY observed_at DESC`,
+       FROM dossier_skus WHERE workspace_id = $1 AND brand_id = $2 ORDER BY observed_at DESC`,
       [workspaceId, brandId],
     ),
     read<{
@@ -103,19 +136,13 @@ export async function recalculateBrandOpportunity(
       observed_at: string;
     }>(
       `SELECT id, signal_type, trust_tier, severity_score, headline, source_connector_type, observed_at
-       FROM commercial_signals WHERE workspace_id = $1 AND brand_id = $2
+       FROM dossier_signals WHERE workspace_id = $1 AND brand_id = $2 AND usable_for_outreach
        ORDER BY severity_score DESC, observed_at DESC`,
       [workspaceId, brandId],
     ),
-    read<{
-      id: string;
-      shipper_type: string;
-      shipper_raw: string;
-      teu_count: string;
-      arrival_date: string | null;
-    }>(
-      `SELECT id, shipper_type, shipper_raw, teu_count, arrival_date
-       FROM customs_shipments WHERE workspace_id = $1 AND brand_id = $2
+    read<ShipmentObservation>(
+      `SELECT shipper_type, shipper_raw, teu_count, CURRENT_DATE - arrival_date AS days_ago
+       FROM reported_shipments WHERE workspace_id = $1 AND brand_id = $2
        ORDER BY arrival_date DESC NULLS LAST`,
       [workspaceId, brandId],
     ),
@@ -133,8 +160,7 @@ export async function recalculateBrandOpportunity(
       `SELECT id, full_name, deliverability, seniority_role, job_title, email, linkedin_url,
               COALESCE(confidence_score, 50) AS confidence_score,
               COALESCE(tenure_status, 'UNCONFIRMED') AS tenure_status
-       FROM contacts
-       WHERE workspace_id = $1 AND brand_id = $2 AND COALESCE(rejected_by_user, FALSE) = FALSE`,
+       FROM eligible_contacts WHERE workspace_id = $1 AND brand_id = $2`,
       [workspaceId, brandId],
     ),
     read<{
@@ -147,6 +173,7 @@ export async function recalculateBrandOpportunity(
     }>(
       `SELECT country_code, raw_rank, challenger_rank, sku_count, local_origin_status, channel_sources
        FROM brand_market_rankings WHERE workspace_id = $1 AND brand_id = $2
+       AND observed_at >= NOW() - INTERVAL '60 days' AND local_origin_status <> 'CROSS_BORDER_WHITE_LABEL'
        ORDER BY raw_rank ASC`,
       [workspaceId, brandId],
     ),
@@ -231,17 +258,16 @@ export async function recalculateBrandOpportunity(
   const hasEpaOrRetail = signals.some((s) => ['EPA_CERTIFIED', 'EPA_COMMERCIAL_BUYER', 'SPECIALTY_RETAIL_STOCKED'].includes(s.signal_type));
   const hasContractPo = signals.some((s) => s.signal_type === 'CONTRACT_PO_BUYER');
   const hasTrademark = signals.some((s) => s.signal_type === 'TRADEMARK_FILING');
-  const totalTeu = shipments.reduce((acc, s) => acc + (Number(s.teu_count) || 1), 0);
+  const totalTeu = shipments.reduce((acc, s) => acc + Number(s.teu_count ?? 0), 0);
   const topRanking = rankings[0] || null;
-  const hasLocalTop50 = Boolean(topRanking && topRanking.raw_rank <= 50) || signals.some((s) => s.signal_type === 'LOCAL_MARKET_TOP_50');
 
-  if (topRanking && topRanking.local_origin_status !== 'CROSS_BORDER_WHITE_LABEL' && topRanking.raw_rank <= 50) {
+  if (topRanking && topRanking.raw_rank <= 50) {
     const pts = topRanking.local_origin_status === 'VERIFIED_LOCAL' ? 28 : 26;
     icpScore += pts;
     factors.push({
       dimension: 'ICP_FIT',
       points: pts,
-      label: `${topRanking.country_code} 洗衣凝珠榜 #${topRanking.raw_rank}（本土第 ${topRanking.challenger_rank} · ${topRanking.sku_count} 个凝珠 SKU 在售）`,
+      label: `${topRanking.country_code} 洗衣凝珠样本综合排名 #${topRanking.raw_rank}（${topRanking.sku_count} 个 SKU，非销量排名）`,
     });
   } else if (estUnits >= 1000 && estUnits <= 500000) {
     const pts = estUnits > 60000 ? 29 : 28;
@@ -249,7 +275,7 @@ export async function recalculateBrandOpportunity(
     factors.push({ dimension: 'ICP_FIT', points: pts, label: `月销体量估算 ~${estUnits.toLocaleString()} 件，契合 2万–50万粒起订区间` });
   } else if (totalTeu >= 2) {
     icpScore += 27;
-    factors.push({ dimension: 'ICP_FIT', points: 27, label: `海运提单累计 ${totalTeu.toFixed(1)} TEU，具备明确柜量采购力` });
+    factors.push({ dimension: 'ICP_FIT', points: 27, label: `提单已知柜量合计 ${totalTeu.toFixed(1)} TEU` });
   } else if (hasContractPo) {
     icpScore += 26;
     factors.push({ dimension: 'ICP_FIT', points: 26, label: 'USAspending 实锤洗涤剂/凝珠招采中标主体，具备持续大宗履约需求' });
@@ -258,13 +284,13 @@ export async function recalculateBrandOpportunity(
     factors.push({ dimension: 'ICP_FIT', points: 25, label: 'B2B 商业分销 / 餐饮酒店供应 / 连锁渠道买方，天然集采体量' });
   } else if (brand.icp_segment === 'A2_ADJACENT' && skus.length >= 3) {
     icpScore += 22;
-    factors.push({ dimension: 'ICP_FIT', points: 22, label: `成熟跨界香氛/家居品牌 (${skus.length} 个在售 SKU)，匹配 2万粒 ODM 快反扩品` });
+    factors.push({ dimension: 'ICP_FIT', points: 22, label: `成熟跨界香氛/家居品牌 (${skus.length} 个产品记录)，匹配 2万粒 ODM 快反扩品` });
   } else if (hasEpaOrRetail && skus.length > 0) {
     icpScore += 24;
-    factors.push({ dimension: 'ICP_FIT', points: 24, label: '入驻北美主流零售渠道/EPA 家用合规清单，具备真实零售出货体量' });
+    factors.push({ dimension: 'ICP_FIT', points: 24, label: '零售渠道或 EPA 家用产品名录有对应产品，销量待核实' });
   } else if (hasEpaOrRetail) {
     icpScore += 19;
-    factors.push({ dimension: 'ICP_FIT', points: 19, label: '已在 Vitacost / iHerb / Grove / EPA 零售体系核实上架，待补全在售 SKU' });
+    factors.push({ dimension: 'ICP_FIT', points: 19, label: '零售渠道或 EPA 产品名录有记录，待补全 SKU' });
   } else if (brand.storefront_platform === 'SHOPIFY' && skus.length >= 2) {
     icpScore += 22;
     factors.push({ dimension: 'ICP_FIT', points: 22, label: `活跃独立站 D2C 品牌 (${skus.length} 个目标品类 SKU 在架)` });
@@ -273,7 +299,7 @@ export async function recalculateBrandOpportunity(
     factors.push({ dimension: 'ICP_FIT', points: 20, label: 'USPTO Class 003 真实商标主体，筹备新品阶段' });
   } else if ((brand.estimated_monthly_traffic || 0) >= 10000 || skus.length >= 1) {
     icpScore += 17;
-    factors.push({ dimension: 'ICP_FIT', points: 17, label: '具备公开在售产品或独立站基础流量' });
+    factors.push({ dimension: 'ICP_FIT', points: 17, label: '具备公开产品记录或独立站基础流量' });
   } else {
     icpScore += 10;
     factors.push({ dimension: 'ICP_FIT', points: 10, label: '初步线索实体，待进一步产品与渠道充实' });
@@ -303,74 +329,30 @@ export async function recalculateBrandOpportunity(
   icpScore = Math.max(0, Math.min(30, icpScore));
 
   // 2. Dimension 2: Supply Chain Openness (0-25)
-  let supplyScore = 0;
-  const hasTradingImporter = shipments.some((s) => s.shipper_type === 'TRADING_CO');
-  const hasFactoryImporter = shipments.some((s) => ['FACTORY', 'UNKNOWN', 'LOGISTICS'].includes(s.shipper_type));
-  const factoryAuditedClear = brand.metadata?.factory_audit_status === 'CLEAR_NO_OWN_FACTORY';
-  const hasRetailChannelProof = signals.some((s) =>
-    ['SPECIALTY_RETAIL_STOCKED', 'EPA_CERTIFIED', 'EPA_COMMERCIAL_BUYER', 'TRADEMARK_FILING', 'EWG_VERIFIED_CLEAN', 'FAIRE_WHOLESALE_BRAND', 'LOCAL_MARKET_TOP_50'].includes(
-      s.signal_type,
-    ),
-  );
-
-  if (hasTradingImporter) {
-    supplyScore = 25;
-    factors.push({ dimension: 'SUPPLY_OPENNESS', points: 25, label: '提单证实正从外贸中间商进口，源头工厂直供替换空间极高' });
-  } else if (hasFactoryImporter && shipments.length > 0) {
-    supplyScore = 22;
-    factors.push({ dimension: 'SUPPLY_OPENNESS', points: 22, label: `海运提单命中 ${shipments.length} 条进口记录，已建立海外代工采购链` });
-  } else if (hasLocalTop50) {
-    supplyScore = 20;
-    factors.push({ dimension: 'SUPPLY_OPENNESS', points: 20, label: '本国洗衣凝珠 Top 10–50 非巨头挑战者品牌，轻资产高概率依赖外部 OEM/ODM 凝珠产线' });
-  } else if (brand.icp_segment === 'B_DISTRIBUTOR') {
-    supplyScore = 22;
-    factors.push({ dimension: 'SUPPLY_OPENNESS', points: 22, label: '纯零售/渠道分销采购商，无自有生产厂，天然依赖外部 OEM 供货' });
-  } else if (brand.icp_segment === 'A2_ADJACENT') {
-    supplyScore = 19;
-    factors.push({ dimension: 'SUPPLY_OPENNESS', points: 19, label: '非日化自建制造背景跨界品牌，新品 100% 依赖外部 ODM/OEM' });
-  } else if (hasRetailChannelProof) {
-    supplyScore = factoryAuditedClear ? 19 : 17;
-    factors.push({
-      dimension: 'SUPPLY_OPENNESS',
-      points: supplyScore,
-      label: factoryAuditedClear
-        ? '商超/合规渠道品牌且通过官网无自建工厂核验，具备明确 OEM 代工合作条件'
-        : '商超/合规渠道品牌，具备较高 OEM 代工外包潜力',
-    });
-  } else if (brand.storefront_platform === 'SHOPIFY' || brand.icp_segment === 'A1_NATIVE') {
-    supplyScore = factoryAuditedClear ? 17 : 15;
-    factors.push({
-      dimension: 'SUPPLY_OPENNESS',
-      points: supplyScore,
-      label: factoryAuditedClear
-        ? '轻资产消费品牌，官网核验无自有生产设施，倾向外部合同制造'
-        : '轻资产独立站消费品牌，倾向外部合同制造',
-    });
-  } else {
-    supplyScore = 12;
-    factors.push({ dimension: 'SUPPLY_OPENNESS', points: 12, label: '独立家清消费品牌，具备外部 OEM 扩品潜力' });
-  }
+  const hasTradingImporter = shipments.some(s => s.shipper_type === 'TRADING_CO');
+  const supplyScore = hasTradingImporter ? 25 : shipments.some(s => s.shipper_type === 'FACTORY') ? 18 : shipments.length ? 10 : 0;
+  const supplyLabel = hasTradingImporter
+    ? '进口提单发货方疑似贸易商，直供意向待核实'
+    : shipments.length ? `命中 ${shipments.length} 条进口记录，代工关系待核实` : '缺少外部供货证据，生产模式待核实';
+  factors.push({ dimension: 'SUPPLY_OPENNESS', points: supplyScore, label: [supplyLabel, describeShipmentChange(shipments)].filter(Boolean).join('；') });
 
   // 3. Dimension 3: Timing & Pain Signal Sharpness (0-25)
   let timingScore = 0;
   const nowMs = Date.now();
   const dynamicSignals = signals.filter(
     (s) =>
-      s.trust_tier !== 'INFERRED_HYPOTHESIS' &&
+      Date.parse(s.observed_at) >= nowMs - 180 * 86_400_000 &&
       s.severity_score >= 14 &&
       [
+        'SOURCING_REQUEST',
         'DISSOLUTION_FAILURE',
         'LEAKAGE',
         'CLUMPING',
         'PACKAGING_DAMAGE',
         'PERFORMANCE_ODOR',
         'STOCKOUT_DELAY',
-        'TRADING_CO_IMPORTER',
-        'OEM_IMPORTER',
         'CONTRACT_PO_BUYER',
-        'EPA_COMMERCIAL_BUYER',
         'TRADEMARK_FILING',
-        'CATEGORY_GAP',
         'CROWDFUNDING_LAUNCH',
         'FUNDING_EXPANSION',
         'AD_SCALING_MOMENTUM',
@@ -378,61 +360,63 @@ export async function recalculateBrandOpportunity(
         'TRADE_SHOW_BUYER',
         'AMAZON_NEW_RELEASE_SURGE',
         'COMPLIANCE_RECALL_WINDOW',
-        'LOCAL_MARKET_TOP_50',
       ].includes(s.signal_type),
   );
 
   if (dynamicSignals.length > 0) {
-    const distinctDynamicTypes = new Set(dynamicSignals.map((s) => s.signal_type));
     const topSig = dynamicSignals[0];
-    const ageDays = topSig.observed_at ? Math.max(0, (nowMs - Date.parse(topSig.observed_at)) / 86_400_000) : 0;
-    const recencyPenalty = Number.isFinite(ageDays) && ageDays > 180 ? 3 : 0;
-    const multiTypeBonus = distinctDynamicTypes.size > 1 ? 3 : 0;
-    timingScore = Math.max(12, Math.min(25, Math.max(17, topSig.severity_score) + multiTypeBonus - recencyPenalty));
+    const otherSource = dynamicSignals.some(s => s.source_connector_type !== topSig.source_connector_type && s.signal_type !== topSig.signal_type);
+    timingScore = Math.min(25, topSig.severity_score + (otherSource ? 3 : 0));
     factors.push({ dimension: 'TIMING_SIGNAL', points: timingScore, label: topSig.headline });
-  } else if (signals.length > 0) {
-    timingScore = Math.min(12, Math.max(8, signals[0].severity_score - 5));
-    factors.push({ dimension: 'TIMING_SIGNAL', points: timingScore, label: `静态渠道/扩品信号：${signals[0].headline}` });
   } else {
-    timingScore = 5;
-    factors.push({ dimension: 'TIMING_SIGNAL', points: 5, label: '仅静态在售，尚无明确差评痛点或扩品窗口信号' });
+    factors.push({ dimension: 'TIMING_SIGNAL', points: 0, label: '暂无近期采购时机或产品痛点证据' });
   }
 
   // 4. Dimension 4: Contact Reachability (0-20) — strictly ignore OTHER_IRRELEVANT / blocked / departed contacts
   let reachScore = 0;
   const BUYER_ROLES = new Set(['FOUNDER', 'OPS_SUPPLY_CHAIN', 'SOURCING', 'PRODUCT_DEV', 'BUYER']);
-  const activeContacts = contacts.filter((c) => c.tenure_status !== 'LIKELY_DEPARTED');
+  const executives = contacts.filter(c => BUYER_ROLES.has(c.seniority_role));
+  const activeContacts = executives.filter(c => c.tenure_status === 'ACTIVE_CONFIRMED');
   const deliverableExec = activeContacts.find(
-    (c) => c.deliverability === 'DELIVERABLE' && BUYER_ROLES.has(c.seniority_role) && Boolean(c.email),
+    (c) => c.deliverability === 'DELIVERABLE' && Boolean(c.email),
   );
   const mxOrCatchAllExec = activeContacts.find(
-    (c) => ['MX_VALID', 'CATCH_ALL'].includes(c.deliverability) && BUYER_ROLES.has(c.seniority_role) && Boolean(c.email),
+    (c) => ['MX_VALID', 'CATCH_ALL'].includes(c.deliverability) && Boolean(c.email),
   );
-  const wholesaleMail = activeContacts.find(
+  const wholesaleMail = contacts.find(
     (c) => c.seniority_role === 'WHOLESALE_CHANNEL' && ['DELIVERABLE', 'MX_VALID', 'CATCH_ALL'].includes(c.deliverability) && Boolean(c.email),
   );
   const linkedinExec = activeContacts.find(
-    (c) => Boolean(c.linkedin_url) && BUYER_ROLES.has(c.seniority_role) && (c.confidence_score ?? 50) >= 50,
+    (c) => Boolean(c.linkedin_url) && (c.confidence_score ?? 50) >= 50,
   );
-  const storefrontMail = activeContacts.find(
+  const storefrontMail = contacts.find(
     (c) => c.seniority_role === 'GENERIC_FALLBACK' && ['DELIVERABLE', 'MX_VALID', 'CATCH_ALL'].includes(c.deliverability) && Boolean(c.email),
   );
+
+  const pendingExec = executives.find(c => c.tenure_status !== 'ACTIVE_CONFIRMED' && c.email && c.deliverability === 'DELIVERABLE');
+  const pendingLinkedin = executives.find(c => c.tenure_status !== 'ACTIVE_CONFIRMED' && c.linkedin_url && c.confidence_score >= 50);
 
   if (deliverableExec) {
     reachScore = 20;
     factors.push({ dimension: 'REACHABILITY', points: 20, label: `已锁定实测可直达决策人邮箱 (${deliverableExec.email})` });
   } else if (mxOrCatchAllExec) {
     reachScore = 15;
-    factors.push({ dimension: 'REACHABILITY', points: 15, label: `已锁定决策人企业邮箱 (${mxOrCatchAllExec.email} · ${mxOrCatchAllExec.deliverability})` });
+    factors.push({ dimension: 'REACHABILITY', points: 15, label: `已确认在职，个人邮箱可达性待核实 (${mxOrCatchAllExec.email} · ${mxOrCatchAllExec.deliverability})` });
   } else if (wholesaleMail) {
     reachScore = 12;
     factors.push({ dimension: 'REACHABILITY', points: 12, label: `已提取品牌商务/批发合作渠道 (${wholesaleMail.email})` });
   } else if (linkedinExec) {
     reachScore = 10;
     factors.push({ dimension: 'REACHABILITY', points: 10, label: `已定位在职决策人 LinkedIn (${linkedinExec.full_name} · ${linkedinExec.job_title || linkedinExec.seniority_role})` });
+  } else if (pendingExec) {
+    reachScore = 8;
+    factors.push({ dimension: 'REACHABILITY', points: 8, label: `邮箱可达，任职待确认 (${pendingExec.email})` });
   } else if (storefrontMail) {
     reachScore = 5;
     factors.push({ dimension: 'REACHABILITY', points: 5, label: `仅有官网通用公开邮箱 (${storefrontMail.email})，建议补全实名决策人` });
+  } else if (pendingLinkedin) {
+    reachScore = 3;
+    factors.push({ dimension: 'REACHABILITY', points: 3, label: `LinkedIn 任职待确认 (${pendingLinkedin.full_name})` });
   } else {
     reachScore = 0;
     factors.push({ dimension: 'REACHABILITY', points: 0, label: '暂缺可触达在职决策人或商务合作邮箱' });
@@ -483,7 +467,7 @@ export async function recalculateBrandOpportunity(
   // Deduplicate whyNowParts by signal_type so repeated signals of the same type never crowd out diverse evidence
   const seenSigTypes = new Set<string>();
   const whyNowParts: string[] = [];
-  for (const s of signals) {
+  for (const s of dynamicSignals) {
     if (seenSigTypes.has(s.signal_type)) continue;
     seenSigTypes.add(s.signal_type);
     whyNowParts.push(s.headline);
@@ -491,9 +475,7 @@ export async function recalculateBrandOpportunity(
   }
   const whyNowSummary = whyNowParts.length
     ? whyNowParts.join('；')
-    : (brand.icp_segment === 'A2_ADJACENT'
-      ? `${brand.canonical_name} 属于高契合跨界扩品品牌，适合以 20,000 粒 ODM 现成配方切入。`
-      : `${brand.canonical_name} 符合目标市场家清代工基础体量画像。`);
+    : `${brand.canonical_name} 暂无明确的近期采购时机，需进一步核实。`;
 
   const isBrandedReseller = Boolean(brand.metadata && brand.metadata.branded_goods_reseller === true);
   if (isBrandedReseller) {
@@ -504,7 +486,7 @@ export async function recalculateBrandOpportunity(
   let targetStatus = 'READY_FOR_BATTLE';
   const nonReachScore = icpScore + supplyScore + timingScore;
   const hasVerifiedEntityAnchor = Boolean(
-    (brand.normalized_domain && brand.metadata?.website_verified !== false) ||
+    (brand.normalized_domain && (brand.metadata?.website_verified === true || brand.metadata?.domain_locked === true)) ||
     (brand.amazon_store_url && skus.some(s => s.channel === 'AMAZON')) ||
     shipments.length || hasContractPo,
   );

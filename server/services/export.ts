@@ -38,7 +38,7 @@ const STATUS_ZH: Record<string, string> = {
 };
 
 const SOURCE_ZH: Record<string, string> = {
-  EPA_USDA_REGISTRY: 'EPA Safer Choice 官方目录',
+  EPA_USDA_REGISTRY: 'EPA 产品名录 / USDA 检索线索',
   EWG_CLEANING_VERIFIED: 'EWG 环保清洁认证目录',
   SPECIALTY_RETAIL_DIRECTORY: 'Vitacost / iHerb / Grove / 零售平台',
   FAIRE_CROWDFUND_RADAR: 'Faire 批发 & Kickstarter 众筹',
@@ -93,12 +93,12 @@ export function buildOpportunitiesFilter(workspaceId: string, filters: Opportuni
   if (signalFilter !== 'ALL') {
     if (signalFilter === 'ANY_REVIEW_PAIN') {
       where.push(
-        `EXISTS (SELECT 1 FROM commercial_signals cs WHERE cs.brand_id = b.id AND cs.workspace_id = o.workspace_id AND cs.signal_type IN ('DISSOLUTION_FAILURE','LEAKAGE','CLUMPING','PACKAGING_DAMAGE','PERFORMANCE_ODOR'))`,
+        `EXISTS (SELECT 1 FROM dossier_signals cs WHERE cs.brand_id = b.id AND cs.workspace_id = o.workspace_id AND cs.signal_type IN ('DISSOLUTION_FAILURE','LEAKAGE','CLUMPING','PACKAGING_DAMAGE','PERFORMANCE_ODOR'))`,
       );
     } else {
       params.push(signalFilter);
       where.push(
-        `EXISTS (SELECT 1 FROM commercial_signals cs WHERE cs.brand_id = b.id AND cs.workspace_id = o.workspace_id AND cs.signal_type = $${params.length})`,
+        `EXISTS (SELECT 1 FROM dossier_signals cs WHERE cs.brand_id = b.id AND cs.workspace_id = o.workspace_id AND cs.signal_type = $${params.length})`,
       );
     }
   }
@@ -110,11 +110,11 @@ export function buildOpportunitiesFilter(workspaceId: string, filters: Opportuni
   }
   if (filters.has_email === 'dm_verified') {
     where.push(
-      `EXISTS (SELECT 1 FROM contacts c WHERE c.brand_id = b.id AND c.workspace_id = o.workspace_id AND COALESCE(c.rejected_by_user, FALSE) = FALSE AND COALESCE(c.tenure_status, 'UNCONFIRMED') <> 'LIKELY_DEPARTED' AND c.email <> '' AND c.deliverability NOT IN ('INVALID','CS_BLOCKED') AND c.seniority_role IN ('FOUNDER','OPS_SUPPLY_CHAIN','SOURCING','PRODUCT_DEV','BUYER'))`,
+      `EXISTS (SELECT 1 FROM eligible_contacts c WHERE c.brand_id = b.id AND c.workspace_id = o.workspace_id AND c.tenure_status = 'ACTIVE_CONFIRMED' AND c.email <> '' AND c.deliverability = 'DELIVERABLE' AND c.seniority_role IN ('FOUNDER','OPS_SUPPLY_CHAIN','SOURCING','PRODUCT_DEV','BUYER'))`,
     );
   } else if (filters.has_email === 'true') {
     where.push(
-      `EXISTS (SELECT 1 FROM contacts c WHERE c.brand_id = b.id AND c.workspace_id = o.workspace_id AND COALESCE(c.rejected_by_user, FALSE) = FALSE AND c.email <> '' AND c.deliverability NOT IN ('INVALID','CS_BLOCKED') AND c.seniority_role <> 'OTHER_IRRELEVANT')`,
+      `EXISTS (SELECT 1 FROM eligible_contacts c WHERE c.brand_id = b.id AND c.workspace_id = o.workspace_id AND c.email <> '' AND c.deliverability IN ('DELIVERABLE','MX_VALID','CATCH_ALL'))`,
     );
   }
   if (q) {
@@ -217,7 +217,7 @@ export function buildOpportunitiesExportBuffer(
     const usableContacts = r.contacts.filter(
       (c) => !['INVALID', 'CS_BLOCKED'].includes(c.deliverability) && c.seniority_role !== 'OTHER_IRRELEVANT',
     );
-    const topContact = usableContacts[0] || r.contacts[0];
+    const topContact = usableContacts[0];
     const allContactsSummary = usableContacts
       .slice(0, 5)
       .map((c) => {
@@ -256,7 +256,7 @@ export function buildOpportunitiesExportBuffer(
       线索状态: STATUS_ZH[r.status] || r.status,
       买方画像: SEGMENT_ZH[r.icp_segment] || r.icp_segment,
       目标市场国家: sanitizeSpreadsheetValue(r.hq_country || 'US'),
-      本国凝珠榜排名: r.local_market_rank ? `#${r.local_market_rank} (本土第 ${r.local_challenger_rank || '?'})` : '',
+      凝珠样本综合排名: r.local_market_rank ? `#${r.local_market_rank} (非巨头第 ${r.local_challenger_rank || '?'})` : '',
       本土归属校验: sanitizeSpreadsheetValue(r.local_origin_status || ''),
       品牌与公司名称: sanitizeSpreadsheetValue(r.brand_name),
       SEC备案法定实体: sanitizeSpreadsheetValue(meta.sec_entity_name || ''),
@@ -272,7 +272,7 @@ export function buildOpportunitiesExportBuffer(
       匹配工厂方案卡: sanitizeSpreadsheetValue(solutionLabel),
       四维得分_ICP_供应_时机_触达: `${r.icp_fit_score} / ${r.supply_openness_score} / ${r.timing_signal_score} / ${r.reachability_score}`,
       核心商机洞察: sanitizeSpreadsheetValue(r.why_now_summary),
-      代表在售SKU与单价: sanitizeSpreadsheetValue(skuSample),
+      代表产品与单价: sanitizeSpreadsheetValue(skuSample),
       商业信号与原文摘录: sanitizeSpreadsheetValue(topSignalsText),
       信号出处原文链接: sanitizeSpreadsheetValue(sourceUrls),
       首选联系人: sanitizeSpreadsheetValue(topContact?.full_name || ''),
@@ -402,6 +402,11 @@ export async function exportWorkspaceOpportunities(
   const { whereSql, params } = buildOpportunitiesFilter(workspaceId, filters);
 
   const sql = `
+    WITH export_messages AS NOT MATERIALIZED (
+      SELECT m.* FROM outreach_messages m WHERE m.workspace_id = $1
+        AND NOT EXISTS (SELECT 1 FROM drafts_needing_review r WHERE r.id = m.id)
+        AND (m.contact_id IS NULL OR EXISTS (SELECT 1 FROM eligible_contacts c WHERE c.id = m.contact_id AND c.workspace_id = m.workspace_id))
+    )
     SELECT
       o.id AS opp_id,
       o.brand_id,
@@ -436,8 +441,9 @@ export async function exportWorkspaceOpportunities(
         (SELECT json_agg(c)
          FROM (
            SELECT full_name, job_title, seniority_role, email, deliverability, linkedin_url, source_provider, source_url
-           FROM contacts WHERE brand_id = b.id AND workspace_id = o.workspace_id
-           ORDER BY (deliverability = 'DELIVERABLE') DESC, (email <> '') DESC, created_at ASC
+           FROM eligible_contacts WHERE brand_id = b.id AND workspace_id = o.workspace_id
+           ORDER BY preferred_email DESC, (tenure_status = 'ACTIVE_CONFIRMED') DESC, (deliverability = 'DELIVERABLE') DESC,
+                    (email <> '') DESC, (seniority_role IN ('SOURCING','BUYER')) DESC, (linkedin_url <> '') DESC, confidence_score DESC, created_at ASC
          ) c),
         '[]'::json
       ) AS contacts,
@@ -445,7 +451,7 @@ export async function exportWorkspaceOpportunities(
         (SELECT json_agg(s)
          FROM (
            SELECT signal_type, trust_tier, severity_score, headline, summary, verbatim_quotes, source_url
-           FROM commercial_signals WHERE brand_id = b.id AND workspace_id = o.workspace_id
+           FROM dossier_signals WHERE brand_id = b.id AND workspace_id = o.workspace_id
            ORDER BY severity_score DESC, observed_at DESC
            LIMIT 5
          ) s),
@@ -455,22 +461,22 @@ export async function exportWorkspaceOpportunities(
         (SELECT json_agg(k)
          FROM (
            SELECT channel, title, price_usd, pack_count, in_stock, product_url
-           FROM brand_skus WHERE brand_id = b.id AND workspace_id = o.workspace_id
+           FROM dossier_skus WHERE brand_id = b.id AND workspace_id = o.workspace_id
            ORDER BY observed_at DESC
            LIMIT 5
          ) k),
         '[]'::json
       ) AS skus,
       COALESCE(
-        (SELECT m.subject FROM outreach_messages m WHERE m.opportunity_id = o.id AND m.channel = 'EMAIL' ORDER BY m.step_number ASC LIMIT 1),
+        (SELECT m.subject FROM export_messages m WHERE m.opportunity_id = o.id AND m.channel = 'EMAIL' ORDER BY m.step_number ASC LIMIT 1),
         ''
       ) AS email_subject,
       COALESCE(
-        (SELECT m.body FROM outreach_messages m WHERE m.opportunity_id = o.id AND m.channel = 'EMAIL' ORDER BY m.step_number ASC LIMIT 1),
+        (SELECT m.body FROM export_messages m WHERE m.opportunity_id = o.id AND m.channel = 'EMAIL' ORDER BY m.step_number ASC LIMIT 1),
         ''
       ) AS email_body,
       COALESCE(
-        (SELECT m.body FROM outreach_messages m WHERE m.opportunity_id = o.id AND m.channel = 'LINKEDIN' ORDER BY m.step_number ASC LIMIT 1),
+        (SELECT m.body FROM export_messages m WHERE m.opportunity_id = o.id AND m.channel = 'LINKEDIN' ORDER BY m.step_number ASC LIMIT 1),
         ''
       ) AS linkedin_body
     FROM opportunities o

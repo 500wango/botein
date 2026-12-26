@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ArrowClockwise,
-  ArrowSquareOut,
-  LinkedinLogo,
-  PaperPlaneTilt,
-  PencilSimple,
-  Phone,
-  Sparkle,
-} from '@phosphor-icons/react';
+import { ArrowClockwise } from '@phosphor-icons/react/ArrowClockwise';
+import { ArrowSquareOut } from '@phosphor-icons/react/ArrowSquareOut';
+import { LinkedinLogo } from '@phosphor-icons/react/LinkedinLogo';
+import { PaperPlaneTilt } from '@phosphor-icons/react/PaperPlaneTilt';
+import { PencilSimple } from '@phosphor-icons/react/PencilSimple';
+import { Phone } from '@phosphor-icons/react/Phone';
+import { Sparkle } from '@phosphor-icons/react/Sparkle';
 import {
   api,
   COUNTRY_META,
@@ -15,7 +13,8 @@ import {
   type BattlecardDetail,
   type OpportunityListItem,
 } from '../api';
-import { fetchCached, getCached, invalidateCache, prefetchCached } from '../lib/cache';
+import { fetchCached, getCached, invalidateCache } from '../lib/cache';
+import { loadQueue, prefetchDossier, type OppListResponse } from '../lib/inbox';
 import { ContactsSection } from './dossier/ContactsSection';
 import { EvidenceSection } from './dossier/EvidenceSection';
 import { OutreachComposer } from './dossier/OutreachComposer';
@@ -29,15 +28,6 @@ interface OpportunityDossierProps {
   onJumpSources: () => void;
   onItemsLoaded?: (items: OpportunityListItem[]) => void;
 }
-
-interface OppListResponse {
-  items: OpportunityListItem[];
-  counts: Record<string, number>;
-  country_counts?: Record<string, number>;
-}
-
-const isDeliverableStatus = (status?: string | null) =>
-  Boolean(status && ['DELIVERABLE', 'MX_VALID', 'CATCH_ALL'].includes(status));
 
 function DossierSkeleton() {
   return (
@@ -96,13 +86,27 @@ export function OpportunityDossier({
   const [debouncedQ, setDebouncedQ] = useState('');
   const [showFilters, setShowFilters] = useState(false);
 
-  const listCacheKey = `opp-list:${statusFilter}|${segmentFilter}|${categoryFilter}|${signalFilter}|${countryFilter}|${emailFilter}|${sortBy}|${debouncedQ}`;
-  const cachedList = getCached<OppListResponse>(listCacheKey);
-
-  const [items, setItems] = useState<OpportunityListItem[]>(cachedList?.items || []);
-  const [counts, setCounts] = useState<Record<string, number>>(cachedList?.counts || {});
-  const [countryCounts, setCountryCounts] = useState<Record<string, number>>(cachedList?.country_counts || {});
-  const [loadingList, setLoadingList] = useState(!cachedList);
+  const query = useMemo(() => {
+    const params = new URLSearchParams({ status: statusFilter });
+    if (segmentFilter !== 'ALL') params.set('segment', segmentFilter);
+    if (categoryFilter !== 'ALL') params.set('category', categoryFilter);
+    if (signalFilter !== 'ALL') params.set('signal', signalFilter);
+    if (countryFilter !== 'ALL') params.set('country', countryFilter);
+    if (emailFilter) params.set('has_email', emailFilter);
+    if (sortBy !== 'score') params.set('sort', sortBy);
+    if (debouncedQ) params.set('q', debouncedQ);
+    return params.toString();
+  }, [statusFilter, segmentFilter, categoryFilter, signalFilter, countryFilter, emailFilter, sortBy, debouncedQ]);
+  const listCacheKey = `opp-list:${query}`;
+  const [list, setList] = useState(() => getCached<OppListResponse>(listCacheKey));
+  const { items = [], counts = {}, country_counts: countryCounts = {} } = list ?? {};
+  const [loadingList, setLoadingList] = useState(!list);
+  const previewStatus = useCallback((status: string) => {
+    if (status === statusFilter) return;
+    const params = new URLSearchParams(query);
+    params.set('status', status);
+    void loadQueue(params.toString()).catch(() => { /* A click will retry. */ });
+  }, [query, statusFilter]);
 
   const [editingDomain, setEditingDomain] = useState(false);
   const [domainInput, setDomainInput] = useState('');
@@ -131,9 +135,7 @@ export function OpportunityDossier({
   const channelTabRef = useRef<'EMAIL' | 'LINKEDIN'>(channelTab);
   channelTabRef.current = channelTab;
   const listReqSeqRef = useRef(0);
-  const listAbortRef = useRef<AbortController | null>(null);
   const detailReqSeqRef = useRef(0);
-  const detailAbortRef = useRef<AbortController | null>(null);
   const prevFilterKeyRef = useRef<string | null>(null);
 
   // Debounce search query (180ms) so fast typing never hammers PostgreSQL
@@ -153,92 +155,52 @@ export function OpportunityDossier({
           : stepsAvailable[0] || 1;
     setStepTab(targetStep);
     const activeMsg = res.messages.find((m) => m.channel === channelTabRef.current && m.step_number === targetStep);
-    const usableContact =
-      res.contacts.find((c) => !['INVALID', 'CS_BLOCKED'].includes(c.deliverability) && c.seniority_role !== 'OTHER_IRRELEVANT') ||
-      res.contacts[0];
-    setSelectedContactId(activeMsg?.contact_id || usableContact?.id || '');
+    const usableContact = res.contacts.find(c => c.eligible && (!activeMsg?.contact_id || c.id === activeMsg.contact_id));
+    setSelectedContactId(usableContact?.id || '');
     setEditingDomain(false);
   }, []);
 
+  const selectDossier = useCallback((id: string) => {
+    if (id === selectedOppIdRef.current) return;
+    const cached = getCached<BattlecardDetail>(`opp-detail:${id}`);
+    if (cached) applyDetailState(cached);
+    prefetchDossier(id);
+    onSelectOpp(id);
+  }, [applyDetailState, onSelectOpp]);
+
   const loadList = useCallback(
     async (opts?: { syncSelection?: boolean; force?: boolean }) => {
-      listAbortRef.current?.abort();
-      const controller = new AbortController();
-      listAbortRef.current = controller;
       const reqSeq = ++listReqSeqRef.current;
 
       const hit = !opts?.force ? getCached<OppListResponse>(listCacheKey) : undefined;
-      if (hit) {
-        setItems(hit.items);
-        setCounts(hit.counts);
-        if (hit.country_counts) setCountryCounts(hit.country_counts);
-        onItemsLoaded?.(hit.items);
-        setLoadingList(false);
-      } else {
-        setLoadingList(true);
-      }
-
+      if (hit) setList(hit);
+      setLoadingList(!hit);
       try {
-        const qs = new URLSearchParams({
-          status: statusFilter,
-          segment: segmentFilter,
-          category: categoryFilter,
-          signal: signalFilter,
-          country: countryFilter,
-          has_email: emailFilter,
-          sort: sortBy,
-          q: debouncedQ,
-        });
-        const res = await fetchCached<OppListResponse>(
-          listCacheKey,
-          () => api<OppListResponse>(`/opportunities?${qs}`, { signal: controller.signal }),
-          { force: opts?.force, staleTimeMs: 12_000 },
-        );
+        const res = await loadQueue(query, opts?.force);
         if (reqSeq !== listReqSeqRef.current) return;
-        setItems(res.items);
-        setCounts(res.counts);
-        if (res.country_counts) setCountryCounts(res.country_counts);
+        if (res !== hit) setList(res);
         onItemsLoaded?.(res.items);
 
         const curSelected = selectedOppIdRef.current;
         if (res.items.length === 0) {
           if (opts?.syncSelection || !curSelected) onSelectOpp(null);
-        } else if (!curSelected) {
-          onSelectOpp(res.items[0].id);
-        } else if (opts?.syncSelection && !res.items.some((i) => i.id === curSelected)) {
-          onSelectOpp(res.items[0].id);
+        } else if (!curSelected || (opts?.syncSelection && !res.items.some(i => i.id === curSelected))) {
+          selectDossier(res.items[0].id);
         }
       } catch (err) {
-        if ((err as { name?: string })?.name === 'AbortError') return;
         if (reqSeq !== listReqSeqRef.current) return;
         onToast(err instanceof Error ? err.message : '加载商机失败', true);
       } finally {
         if (reqSeq === listReqSeqRef.current) setLoadingList(false);
       }
     },
-    [
-      listCacheKey,
-      statusFilter,
-      segmentFilter,
-      categoryFilter,
-      signalFilter,
-      countryFilter,
-      emailFilter,
-      sortBy,
-      debouncedQ,
-      onSelectOpp,
-      onToast,
-      onItemsLoaded,
-    ],
+    [listCacheKey, query, selectDossier, onSelectOpp, onToast, onItemsLoaded],
   );
 
   const loadDetail = useCallback(
     async (id: string, opts?: { preferredStep?: number; force?: boolean }) => {
       // A mutation on a previous dossier may finish after the user has moved on.
       if (id !== selectedOppIdRef.current) return;
-      detailAbortRef.current?.abort();
-      const controller = new AbortController();
-      detailAbortRef.current = controller;
       const reqSeq = ++detailReqSeqRef.current;
       const cacheKey = `opp-detail:${id}`;
 
@@ -253,13 +215,12 @@ export function OpportunityDossier({
       try {
         const res = await fetchCached<BattlecardDetail>(
           cacheKey,
-          () => api<BattlecardDetail>(`/opportunities/${id}`, { signal: controller.signal }),
+          () => api<BattlecardDetail>(`/opportunities/${id}`),
           { force: opts?.force, staleTimeMs: 15_000 },
         );
         if (reqSeq !== detailReqSeqRef.current || id !== selectedOppIdRef.current) return;
-        applyDetailState(res, opts?.preferredStep);
+        if (res !== hit) applyDetailState(res, opts?.preferredStep);
       } catch (err) {
-        if ((err as { name?: string })?.name === 'AbortError') return;
         if (reqSeq !== detailReqSeqRef.current) return;
         onToast(err instanceof Error ? err.message : '加载客户档案失败', true);
       } finally {
@@ -268,10 +229,6 @@ export function OpportunityDossier({
     },
     [applyDetailState, onToast],
   );
-
-  const handlePrefetchOpp = useCallback((id: string) => {
-    prefetchCached(`opp-detail:${id}`, () => api<BattlecardDetail>(`/opportunities/${id}`), 45_000);
-  }, []);
 
   useEffect(() => {
     const isFilterChange = prevFilterKeyRef.current !== null && prevFilterKeyRef.current !== listCacheKey;
@@ -285,7 +242,6 @@ export function OpportunityDossier({
       setIsCrumbStuck(false);
       void loadDetail(selectedOppId);
     } else {
-      detailAbortRef.current?.abort();
       detailReqSeqRef.current++;
       setDetail(null);
       setLoadingDetail(false);
@@ -299,9 +255,9 @@ export function OpportunityDossier({
     if (idx === -1) return;
     const next = items[idx + 1];
     const prev = items[idx - 1];
-    if (next) handlePrefetchOpp(next.id);
-    if (prev) handlePrefetchOpp(prev.id);
-  }, [selectedOppId, items, handlePrefetchOpp]);
+    if (next) prefetchDossier(next.id);
+    if (prev) prefetchDossier(prev.id);
+  }, [selectedOppId, items]);
 
   // Observe sticky header sentinel via IntersectionObserver (zero scroll handler jank!)
   useEffect(() => {
@@ -320,8 +276,9 @@ export function OpportunityDossier({
 
   useEffect(() => {
     return () => {
-      listAbortRef.current?.abort();
-      detailAbortRef.current?.abort();
+      // fetchCached shares in-flight requests across mounts and prefetches. Ignore stale consumers only.
+      listReqSeqRef.current++;
+      detailReqSeqRef.current++;
     };
   }, []);
 
@@ -343,15 +300,15 @@ export function OpportunityDossier({
       const idx = items.findIndex((x) => x.id === selectedOppId);
       if (e.key === 'j' || e.key === 'J') {
         const next = items[Math.min(items.length - 1, idx + 1)];
-        if (next) onSelectOpp(next.id);
+        if (next) selectDossier(next.id);
       } else if (e.key === 'k' || e.key === 'K') {
         const prev = items[Math.max(0, idx - 1)];
-        if (prev) onSelectOpp(prev.id);
+        if (prev) selectDossier(prev.id);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [items, selectedOppId, onSelectOpp]);
+  }, [items, selectedOppId, selectDossier]);
 
   const copyText = useCallback(async (text: string): Promise<boolean> => {
     try {
@@ -392,7 +349,7 @@ export function OpportunityDossier({
       setChannelTab(next);
       if (!detail) return;
       const msg = detail.messages.find((m) => m.channel === next && m.step_number === stepTab);
-      if (msg?.contact_id) setSelectedContactId(msg.contact_id);
+      if (msg?.contact_id) setSelectedContactId(detail.contacts.find(c => c.id === msg.contact_id && c.eligible)?.id || '');
     },
     [detail, stepTab],
   );
@@ -402,7 +359,7 @@ export function OpportunityDossier({
       setStepTab(nextStep);
       if (!detail) return;
       const msg = detail.messages.find((m) => m.channel === channelTab && m.step_number === nextStep);
-      if (msg?.contact_id) setSelectedContactId(msg.contact_id);
+      if (msg?.contact_id) setSelectedContactId(detail.contacts.find(c => c.id === msg.contact_id && c.eligible)?.id || '');
     },
     [detail, channelTab],
   );
@@ -525,6 +482,11 @@ export function OpportunityDossier({
       if (!msg) return false;
       setBusyAction(mode);
       try {
+        const recipient = detail.contacts.find(c => c.id === selectedContactId && c.eligible);
+        if (mode !== 'COPY_ONLY' && (!recipient || (channelTab === 'EMAIL' && !recipient.email))) {
+          onToast('请先选择当前商机的有效联系人', true);
+          return false;
+        }
         const fullCopy = channelTab === 'EMAIL' ? `Subject: ${subject}\n\n${body}` : body;
         if (mode !== 'SMTP') {
           if (!(await copyText(fullCopy))) return false;
@@ -534,10 +496,6 @@ export function OpportunityDossier({
           }
         }
         if (detail.opportunity.id !== selectedOppIdRef.current) return false;
-        if (!detail.contacts.some((contact) => contact.id === selectedContactId)) {
-          onToast('请先选择当前商机的有效联系人', true);
-          return false;
-        }
         const res = await api<{ status: string; mode: string }>(`/messages/${msg.id}/dispatch`, {
           method: 'POST',
           body: JSON.stringify({ subject, body, contact_id: selectedContactId, mode }),
@@ -674,7 +632,7 @@ export function OpportunityDossier({
     const addr = typeof meta.hq_address === 'string' ? meta.hq_address : '';
     const phone = typeof meta.hq_phone === 'string' ? meta.hq_phone : '';
     const entity = typeof meta.sec_entity_name === 'string' ? meta.sec_entity_name : detail.brand.canonical_name;
-    const selected = detail.contacts.find((c) => c.id === selectedContactId) || detail.contacts[0];
+    const selected = detail.contacts.find((c) => c.id === selectedContactId && c.eligible);
     const attn = selected
       ? `${selected.full_name}${selected.job_title ? ` (${selected.job_title})` : ''}`
       : 'Head of Supply Chain / Operations';
@@ -688,7 +646,7 @@ export function OpportunityDossier({
       .filter(Boolean)
       .join('\n');
     const ok = await copyText(label);
-    if (ok) onToast('已复制实体寄样面单（含收件高管与直拨电话）');
+    if (ok) onToast('已复制寄样面单');
     return ok;
   }, [detail, selectedContactId, copyText, onToast]);
 
@@ -747,29 +705,24 @@ export function OpportunityDossier({
   }, []);
 
   const selectedContact = useMemo(
-    () => detail?.contacts.find((c) => c.id === selectedContactId) || null,
+    () => detail?.contacts.find((c) => c.id === selectedContactId && c.eligible) || null,
     [detail?.contacts, selectedContactId],
-  );
-
-  const hasDeliverableContact = useMemo(
-    () =>
-      Boolean(
-        detail?.contacts.some(
-          (c) => isDeliverableStatus(c.deliverability) && c.seniority_role !== 'OTHER_IRRELEVANT',
-        ),
-      ),
-    [detail?.contacts],
   );
 
   const verdict = useMemo(() => {
     if (!detail) return { label: '继续观察', tone: 'watch' };
-    if (detail.opportunity.total_score >= 70) {
-      return hasDeliverableContact
+    if (detail.opportunity.status === 'HIGH_FIT_NEEDS_CONTACT') {
+      const pending = detail.contacts.some(c => c.eligible && c.email && c.deliverability === 'DELIVERABLE' &&
+        c.tenure_status === 'UNCONFIRMED' && !['WHOLESALE_CHANNEL', 'GENERIC_FALLBACK'].includes(c.seniority_role));
+      return { label: pending ? '先核验联系人在职状态' : '先补全联系人', tone: 'urgent' };
+    }
+    if (detail.opportunity.status === 'READY_FOR_BATTLE') {
+      return detail.contacts.some(c => c.preferred_email)
         ? { label: '建议本周联系', tone: 'urgent' }
         : { label: '先补全联系人', tone: 'urgent' };
     }
     return { label: '继续观察', tone: 'watch' };
-  }, [detail, hasDeliverableContact]);
+  }, [detail]);
 
   return (
     <div className="desk-grid">
@@ -800,9 +753,10 @@ export function OpportunityDossier({
         showFilters={showFilters}
         exportingFmt={exportingFmt}
         searchInputRef={searchInputRef}
-        onSelectOpp={onSelectOpp}
-        onPrefetchOpp={handlePrefetchOpp}
+        onSelectOpp={selectDossier}
+        onPrefetchOpp={prefetchDossier}
         onStatusFilter={setStatusFilter}
+        onPreviewStatus={previewStatus}
         onSegmentFilter={setSegmentFilter}
         onCategoryFilter={setCategoryFilter}
         onSignalFilter={setSignalFilter}
@@ -817,7 +771,7 @@ export function OpportunityDossier({
       />
 
       <section ref={dossierPanelRef} className="dossier-panel" aria-live="polite">
-        {loadingDetail && !detail ? (
+        {(loadingList || loadingDetail) && !detail ? (
           <DossierSkeleton />
         ) : !detail ? (
           <div className="empty-state" style={{ padding: '96px 32px' }}>
@@ -889,7 +843,7 @@ export function OpportunityDossier({
                     return (
                       <span className="hero-place">
                         {cm ? `${cm.nameZh} ${cCode}` : cCode}
-                        {r0 ? ` · 凝珠榜 #${r0.raw_rank}（本土第 ${r0.challenger_rank}）` : ''}
+                        {r0 ? ` · 凝珠样本综合排名 #${r0.raw_rank}（非巨头第 ${r0.challenger_rank}）` : ''}
                       </span>
                     );
                   })()}
@@ -977,13 +931,8 @@ export function OpportunityDossier({
                       {detail.brand.metadata?.domain_locked ? '官网已锁定' : '官网已核验'}
                     </span>
                   )}
-                  {detail.brand.metadata?.factory_audit_status === 'CLEAR_NO_OWN_FACTORY' && (
-                    <span
-                      title={String(detail.brand.metadata?.factory_audit_evidence || '未检出自有工厂')}
-                      className="tag"
-                    >
-                      无自有工厂已核验
-                    </span>
+                  {['UNKNOWN', 'CLEAR_NO_OWN_FACTORY'].includes(String(detail.brand.metadata?.factory_audit_status)) && (
+                    <span title="未发现自产声明，不代表已确认外包" className="tag">生产模式待核实</span>
                   )}
                   {detail.brand.amazon_store_url && (
                     <a href={detail.brand.amazon_store_url} target="_blank" rel="noreferrer" className="hero-link-btn">

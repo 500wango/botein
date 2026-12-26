@@ -8,6 +8,7 @@ import {
   detectCategoriesFromText,
   detectGiantParent,
   detectSelfManufacturer,
+  extractSourcingRequest,
   inferCountryFromCcTld,
   inferMarketCountry,
   isNonBrandDirectoryHost,
@@ -427,6 +428,7 @@ export async function probeStorefrontDomain(
     linkedinCompanyUrls: [],
     linkedinPersonUrls: [],
   };
+  let homepageUrl = '';
   let homepageText = '';
   let storeCurrency = '';
   let storeCurrencyFxConverted = false;
@@ -441,6 +443,7 @@ export async function probeStorefrontDomain(
     homeBody = home.body;
     if (home.status >= 200 && home.status < 400) {
       htmlMeta = extractHtmlMetadata(home.body);
+      homepageUrl = home.finalUrl;
       homepageText = htmlToText(home.body).slice(0, 6000);
       if (htmlMeta.myshopifyDomain || /cdn\.shopify\.com/i.test(home.body)) platform = 'SHOPIFY';
       else if (/woocommerce|wp-content/i.test(home.body)) platform = 'WOOCOMMERCE';
@@ -534,6 +537,7 @@ export async function probeStorefrontDomain(
           linkedinCompanyUrls: [...new Set([...htmlMeta.linkedinCompanyUrls, ...renderedMeta.linkedinCompanyUrls])],
           linkedinPersonUrls: [...new Set([...htmlMeta.linkedinPersonUrls, ...renderedMeta.linkedinPersonUrls])],
         };
+        homepageUrl = rendered.finalUrl;
         homepageText = (rendered.text || htmlToText(rendered.html)).slice(0, 8000);
         if (htmlMeta.myshopifyDomain || /cdn\.shopify\.com/i.test(rendered.html)) platform = 'SHOPIFY';
         else if (/woocommerce|wp-content/i.test(rendered.html)) platform = 'WOOCOMMERCE';
@@ -610,6 +614,7 @@ export async function probeStorefrontDomain(
 
   const subpagePool = [...new Set([...contactCandidates, ...aboutCandidates])];
   let aboutAndSustainabilityText = homepageText;
+  let sourcingRequest = extractSourcingRequest(homepageText, homepageUrl, domain);
 
   // Fetch in parallel batches of 4 so domain probe completes in ~3-5s instead of 45s serial wait
   for (let i = 0; i < subpagePool.length; i += 4) {
@@ -627,7 +632,9 @@ export async function probeStorefrontDomain(
         htmlMeta.reviewPlatform = subMeta.reviewPlatform;
         htmlMeta.reviewWidgetConfig = { ...htmlMeta.reviewWidgetConfig, ...subMeta.reviewWidgetConfig };
       }
-      aboutAndSustainabilityText += ' ' + htmlToText(r.value.body).slice(0, 40_000);
+      const text = htmlToText(r.value.body).slice(0, 40_000);
+      sourcingRequest ??= extractSourcingRequest(text, r.value.finalUrl, domain);
+      aboutAndSustainabilityText += ' ' + text;
     }
     if (detectSelfManufacturer('', domain, aboutAndSustainabilityText).isSelfMfg) break;
   }
@@ -814,7 +821,9 @@ export async function probeStorefrontDomain(
       review_platform: htmlMeta.reviewPlatform || undefined,
       myshopify_domain: htmlMeta.myshopifyDomain || undefined,
       website_verified: true,
-      factory_audit_status: 'CLEAR_NO_OWN_FACTORY',
+      sourcing_request_url: sourcingRequest?.sourceUrl ?? null,
+      factory_audit_status: 'UNKNOWN',
+      factory_audit_evidence: '未发现明确自产声明，是否外包仍需核实',
       factory_audit_method: 'WEBSITE_SUBPAGES',
       factory_audited_at: new Date().toISOString(),
       ...(usedBrowserFallback ? { browser_rendered: true } : {}),
@@ -823,6 +832,10 @@ export async function probeStorefrontDomain(
 
   let skusUpserted = 0;
   let signalsUpserted = 0;
+  if (sourcingRequest && brand.normalizedDomain === domain) {
+    await upsertSignal(pool, workspaceId, brand.id, sourcingRequest);
+    signalsUpserted++;
+  }
 
   for (const sku of targetSkus.slice(0, 15)) {
     const skuId = await upsertSku(pool, workspaceId, brand.id, {

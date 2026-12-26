@@ -202,6 +202,9 @@ CREATE TABLE IF NOT EXISTS brand_market_rankings (
 CREATE INDEX IF NOT EXISTS idx_bmr_ws_country_rank
   ON brand_market_rankings (workspace_id, country_code, raw_rank);
 
+CREATE OR REPLACE VIEW dossier_skus AS
+  SELECT * FROM brand_skus WHERE NOT (channel = 'EPA_REGISTRY' AND external_sku_id LIKE 'USDA-%');
+
 -- 9. Customs Maritime Bills of Lading
 CREATE TABLE IF NOT EXISTS customs_shipments (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -212,10 +215,10 @@ CREATE TABLE IF NOT EXISTS customs_shipments (
   consignee_normalized TEXT NOT NULL,
   shipper_raw TEXT NOT NULL,
   shipper_type TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK (shipper_type IN ('FACTORY', 'TRADING_CO', 'LOGISTICS', 'UNKNOWN')),
-  shipper_country TEXT NOT NULL DEFAULT 'CN',
+  shipper_country TEXT NOT NULL DEFAULT '',
   hs_code TEXT NOT NULL DEFAULT '',
   product_desc TEXT NOT NULL DEFAULT '',
-  teu_count NUMERIC(8, 2) NOT NULL DEFAULT 1.0,
+  teu_count NUMERIC(8, 2),
   weight_kg NUMERIC(12, 2),
   arrival_date DATE,
   source_ref TEXT NOT NULL DEFAULT '',
@@ -225,6 +228,23 @@ CREATE TABLE IF NOT EXISTS customs_shipments (
 
 CREATE INDEX IF NOT EXISTS idx_customs_consignee_trgm
   ON customs_shipments USING GIN (consignee_normalized gin_trgm_ops);
+
+ALTER TABLE customs_shipments ALTER COLUMN teu_count DROP NOT NULL,
+  ALTER COLUMN teu_count DROP DEFAULT, ALTER COLUMN shipper_country SET DEFAULT '',
+  ADD COLUMN IF NOT EXISTS evidence_state TEXT NOT NULL DEFAULT 'PENDING';
+
+-- Legacy imports defaulted missing volume to 1. Preserve the raw value, not the inference.
+CREATE OR REPLACE VIEW reported_shipments AS
+  SELECT DISTINCT ON (workspace_id, brand_id, CASE WHEN starts_with(source_ref, 'AISA_TRADE_BOL:') THEN source_ref ELSE fingerprint END)
+    id, workspace_id, brand_id, fingerprint, consignee_raw, consignee_normalized, shipper_raw, shipper_type,
+    shipper_country, hs_code, product_desc, CASE WHEN evidence_state = 'REPORTED' THEN teu_count END AS teu_count,
+    weight_kg, arrival_date, source_ref, created_at
+  FROM customs_shipments
+  WHERE evidence_state IN ('REPORTED', 'LEGACY_MATCH') AND (hs_code <> '' OR product_desc <> '')
+    AND (arrival_date IS NULL OR arrival_date <= CURRENT_DATE)
+    AND lower(source_ref) !~ '^(aisa_peer_hunt:|aisa_trade_co:|importyeti_public_index|https?://([a-z0-9-]+\.)?importyeti\.com/)'
+  ORDER BY workspace_id, brand_id, CASE WHEN starts_with(source_ref, 'AISA_TRADE_BOL:') THEN source_ref ELSE fingerprint END,
+           (evidence_state = 'REPORTED') DESC, created_at DESC, id;
 
 -- 10. Quantified Commercial Signals & Grounded Evidence
 CREATE TABLE IF NOT EXISTS commercial_signals (
@@ -245,6 +265,39 @@ CREATE TABLE IF NOT EXISTS commercial_signals (
   observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (workspace_id, fingerprint)
 );
+
+-- Quarantine recognizable legacy misattributions without deleting their source records.
+CREATE OR REPLACE VIEW dossier_signals AS
+  SELECT s.id, s.workspace_id, s.brand_id, s.sku_id, s.fingerprint, s.signal_type, s.trust_tier, s.severity_score, s.sample_size,
+    CASE WHEN s.signal_type = 'AD_SCALING_MOMENTUM' THEN 'Meta 广告库检索命中 ' || s.sample_size || ' 条广告，投放趋势待核实'
+      ELSE s.headline END AS headline,
+    s.summary, s.verbatim_quotes, s.source_connector_type, s.source_url, s.observed_at,
+    (s.trust_tier <> 'INFERRED_HYPOTHESIS' AND
+    s.signal_type NOT IN ('LOCAL_MARKET_TOP_50','LOCAL_MARKET_PRESENCE','CUSTOMS_INDEX_HINT','USDA_BIOPREFERRED_HINT')) AS usable_for_outreach
+  FROM commercial_signals s
+  WHERE NOT (s.source_connector_type = 'EPA_USDA_REGISTRY' AND s.verbatim_quotes::text LIKE '%EPA Id: USDA-%')
+    -- The ad parser requires at least two creatives. Legacy page-only hits used sample_size = 1.
+    AND (s.signal_type <> 'AD_SCALING_MOMENTUM' OR s.sample_size >= 2)
+    AND (s.signal_type <> 'SOURCING_REQUEST' OR EXISTS (
+      SELECT 1 FROM brands b WHERE b.id = s.brand_id AND b.workspace_id = s.workspace_id
+        AND b.metadata->>'website_verified' = 'true' AND b.metadata->>'sourcing_request_url' = s.source_url
+        AND regexp_replace(split_part(s.source_url, '/', 3), '^(www|shop|store|us|uk|eu|ca|m)\.', '') = b.normalized_domain
+    ))
+    AND (s.signal_type NOT IN ('SOURCING_REQUEST','STOCKOUT_DELAY','AD_SCALING_MOMENTUM') OR s.observed_at >= NOW() - INTERVAL '30 days')
+    AND (s.signal_type <> 'STOCKOUT_DELAY' OR EXISTS (
+      SELECT 1 FROM dossier_skus k WHERE k.id = s.sku_id AND k.brand_id = s.brand_id AND k.workspace_id = s.workspace_id AND NOT k.in_stock
+    ))
+    AND NOT (s.signal_type IN ('TRADING_CO_IMPORTER','OEM_IMPORTER') AND (
+      (s.headline LIKE '% TEU%' AND EXISTS (SELECT 1 FROM reported_shipments r
+        WHERE r.workspace_id = s.workspace_id AND r.brand_id = s.brand_id AND r.teu_count IS NULL)) OR
+      lower(s.source_url) ~ '^https?://([a-z0-9-]+\.)?importyeti\.com/' OR
+      NOT EXISTS (SELECT 1 FROM reported_shipments r WHERE r.workspace_id = s.workspace_id AND r.brand_id = s.brand_id
+        AND (s.signal_type <> 'TRADING_CO_IMPORTER' OR r.shipper_type = 'TRADING_CO'))
+    ));
+
+CREATE OR REPLACE VIEW pitch_signals AS
+  SELECT * FROM dossier_signals WHERE usable_for_outreach AND observed_at >= NOW() - INTERVAL '180 days'
+    AND source_connector_type NOT IN ('EPA_USDA_REGISTRY','CUSTOMS_BOL_ENGINE');
 
 -- 11. Decision-Maker Contacts & Deliverability
 CREATE TABLE IF NOT EXISTS contacts (
@@ -278,6 +331,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_ws_brand_linkedin
 CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_ws_brand_name_only
   ON contacts (workspace_id, brand_id, LOWER(TRIM(full_name)))
   WHERE email = '' AND linkedin_url = '';
+
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS confidence_score INTEGER NOT NULL DEFAULT 50;
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS tenure_status TEXT NOT NULL DEFAULT 'UNCONFIRMED';
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS verification_notes TEXT NOT NULL DEFAULT '';
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS rejected_by_user BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE OR REPLACE VIEW eligible_contacts AS
+  SELECT c.*, (email <> '' AND deliverability IN ('DELIVERABLE','MX_VALID','CATCH_ALL') AND
+    (seniority_role = 'WHOLESALE_CHANNEL' OR (tenure_status = 'ACTIVE_CONFIRMED' AND seniority_role <> 'GENERIC_FALLBACK'))) AS preferred_email
+  FROM contacts c
+  WHERE NOT rejected_by_user AND tenure_status <> 'LIKELY_DEPARTED'
+    AND deliverability NOT IN ('INVALID','CS_BLOCKED') AND seniority_role <> 'OTHER_IRRELEVANT';
 
 -- 12. Scored Opportunities (Battlecards)
 CREATE TABLE IF NOT EXISTS opportunities (
@@ -344,6 +408,25 @@ CREATE TABLE IF NOT EXISTS outreach_messages (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- An old draft can outlive the facts it cites. Keep the original; require regeneration before sending.
+CREATE OR REPLACE VIEW drafts_needing_review AS
+  SELECT m.id, m.workspace_id, m.channel FROM outreach_messages m
+  JOIN opportunities o ON o.id = m.opportunity_id AND o.workspace_id = m.workspace_id
+  WHERE m.status IN ('DRAFT','COPIED') AND m.sent_at IS NULL AND (
+    -- Some old templates cited a shelf SKU while claiming sales, a private label or a trading intermediary.
+    m.body ~* '(strong shelf traction|currently ships through|private-label & retail household detergent program)'
+    OR EXISTS (
+      SELECT 1 FROM jsonb_array_elements(m.fact_citations) c
+      WHERE (c->>'kind' = 'SIGNAL' AND NOT EXISTS (
+        SELECT 1 FROM pitch_signals s WHERE s.workspace_id = m.workspace_id AND s.brand_id = o.brand_id
+          AND s.id::text = c->>'id' AND s.headline = COALESCE(c->>'excerpt', s.headline)
+      )) OR (c->>'kind' = 'SKU' AND NOT EXISTS (
+        SELECT 1 FROM dossier_skus k WHERE k.workspace_id = m.workspace_id AND k.brand_id = o.brand_id
+          AND k.id::text = c->>'id' AND k.channel <> 'EPA_REGISTRY' AND k.title = COALESCE(c->>'excerpt', k.title)
+      ))
+    )
+  );
 
 -- 14. Bound Rep Mailboxes (SMTP/IMAP) & Workspace Suppression List
 CREATE TABLE IF NOT EXISTS mail_accounts (

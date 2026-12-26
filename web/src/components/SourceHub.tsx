@@ -1,17 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import {
-  Anchor,
-  ArrowsClockwise,
-  CloudArrowUp,
-  GlobeHemisphereWest,
-  Key,
-  ListBullets,
-  MagnifyingGlass,
-  Pulse,
-  Sparkle,
-  Target,
-  UsersThree,
-} from '@phosphor-icons/react';
+import { Anchor } from '@phosphor-icons/react/Anchor';
+import { ArrowsClockwise } from '@phosphor-icons/react/ArrowsClockwise';
+import { CloudArrowUp } from '@phosphor-icons/react/CloudArrowUp';
+import { GlobeHemisphereWest } from '@phosphor-icons/react/GlobeHemisphereWest';
+import { Key } from '@phosphor-icons/react/Key';
+import { ListBullets } from '@phosphor-icons/react/ListBullets';
+import { MagnifyingGlass } from '@phosphor-icons/react/MagnifyingGlass';
+import { Pulse } from '@phosphor-icons/react/Pulse';
+import { Sparkle } from '@phosphor-icons/react/Sparkle';
+import { Target } from '@phosphor-icons/react/Target';
+import { UsersThree } from '@phosphor-icons/react/UsersThree';
 import { api, type AisaWalletStatus, type MarketConfigView, type SourceConnectorView, type SyncRunView } from '../api';
 import { fetchCached, getCached, invalidateCache } from '../lib/cache';
 
@@ -133,8 +131,8 @@ const CONNECTOR_META: Record<string, ConnectorMeta> = {
 
   // 5. 找海外品牌 —— 领先买方意图信号
   META_AD_LIBRARY_RADAR: {
-    title: 'Meta 广告库放量雷达',
-    desc: '监测持续在 Facebook/Instagram 投流获客、现金流充沛的成长型品牌',
+    title: 'Meta 广告库监测',
+    desc: '记录近 30 天检索到的广告数量，仅找到广告主主页不计分',
     priceTag: '免费底座',
     group: 'BRAND_SIGNAL',
   },
@@ -171,8 +169,8 @@ const CONNECTOR_META: Record<string, ConnectorMeta> = {
 
   // 6. 官方合规 & 提单
   EPA_USDA_REGISTRY: {
-    title: '美国 EPA Safer Choice 合规品牌库',
-    desc: '官方认证环保清洁品牌名录，自动过滤巨头与工业大桶清洗剂',
+    title: 'EPA Safer Choice / USDA BioPreferred',
+    desc: 'EPA 产品名录用于核对在册产品；USDA 搜索结果仅作为待核实线索',
     priceTag: '免费官方源',
     group: 'BRAND_COMPLIANCE',
   },

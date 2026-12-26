@@ -1,11 +1,9 @@
-import { memo, useEffect, useRef, type RefObject } from 'react';
-import {
-  Anchor,
-  DownloadSimple,
-  MagnifyingGlass,
-  SlidersHorizontal,
-  X,
-} from '@phosphor-icons/react';
+import { memo, useEffect, useRef, useState, type RefObject } from 'react';
+import { Anchor } from '@phosphor-icons/react/Anchor';
+import { DownloadSimple } from '@phosphor-icons/react/DownloadSimple';
+import { MagnifyingGlass } from '@phosphor-icons/react/MagnifyingGlass';
+import { SlidersHorizontal } from '@phosphor-icons/react/SlidersHorizontal';
+import { X } from '@phosphor-icons/react/X';
 import {
   CATEGORY_ZH,
   COUNTRY_META,
@@ -36,6 +34,7 @@ interface QueueSidebarProps {
   onSelectOpp: (id: string) => void;
   onPrefetchOpp: (id: string) => void;
   onStatusFilter: (v: string) => void;
+  onPreviewStatus: (v: string) => void;
   onSegmentFilter: (v: string) => void;
   onCategoryFilter: (v: string) => void;
   onSignalFilter: (v: string) => void;
@@ -55,7 +54,7 @@ const isDeliverableStatus = (status?: string | null) =>
 function queueStatus(item: OpportunityListItem): { label: string; tone: string } {
   if (['APPROVED_SENT', 'CONTACTED', 'SENT'].includes(item.status)) return { label: '已触达', tone: 'muted' };
   if (item.status === 'FOLLOW_UP_DUE') return { label: '待跟进', tone: 'ochre' };
-  if (isDeliverableStatus(item.best_contact_status) && item.status !== 'WATCHLIST') return { label: '可发信', tone: 'pine' };
+  if (isDeliverableStatus(item.best_contact_status) && item.status === 'READY_FOR_BATTLE') return { label: '可发信', tone: 'pine' };
   if (item.status === 'READY_FOR_BATTLE' || item.status === 'HIGH_FIT_NEEDS_CONTACT') return { label: '待补联系人', tone: 'ochre' };
   return { label: '观察中', tone: 'muted' };
 }
@@ -71,20 +70,11 @@ const QueueRow = memo(function QueueRow({
   onSelect: (id: string) => void;
   onPrefetch: (id: string) => void;
 }) {
-  const rowRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (active && rowRef.current) {
-      rowRef.current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    }
-  }, [active]);
-
   const st = queueStatus(item);
   const cCode = (item.ranked_country || item.hq_country || 'US').toUpperCase();
 
   return (
     <button
-      ref={rowRef}
       type="button"
       onClick={() => onSelect(item.id)}
       onMouseEnter={() => onPrefetch(item.id)}
@@ -137,6 +127,7 @@ export const QueueSidebar = memo(function QueueSidebar(props: QueueSidebarProps)
     onSelectOpp,
     onPrefetchOpp,
     onStatusFilter,
+    onPreviewStatus,
     onSegmentFilter,
     onCategoryFilter,
     onSignalFilter,
@@ -183,12 +174,22 @@ export const QueueSidebar = memo(function QueueSidebar(props: QueueSidebarProps)
   if (emailFilter) {
     activeChips.push({
       key: 'email',
-      label: emailFilter === 'dm_verified' ? '实名高管邮箱' : '任意有效邮箱',
+      label: emailFilter === 'dm_verified' ? '在职决策人可达邮箱' : '任意有效邮箱',
       clear: () => onEmailFilter(''),
     });
   }
 
   const activeIdx = selectedOppId ? items.findIndex((x) => x.id === selectedOppId) : -1;
+  const listRef = useRef<HTMLDivElement>(null);
+  // Defer off-screen rows only on first load. Keep the full list mounted when filtering.
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (items.length > 0) setExpanded(true);
+  }, [items.length]);
+  const visibleItems = expanded ? items : items.slice(0, Math.max(14, activeIdx + 1));
+  useEffect(() => {
+    listRef.current?.querySelector('.queue-row.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [selectedOppId, activeIdx]);
   const totalNonDisq = Object.entries(counts)
     .filter(([k]) => k !== 'DISQUALIFIED')
     .reduce((sum, [, v]) => sum + v, 0);
@@ -230,6 +231,8 @@ export const QueueSidebar = memo(function QueueSidebar(props: QueueSidebarProps)
               type="button"
               role="tab"
               aria-selected={statusFilter === tab.id}
+              onMouseEnter={() => onPreviewStatus(tab.id)}
+              onFocus={() => onPreviewStatus(tab.id)}
               onClick={() => onStatusFilter(tab.id)}
               className={`qtab${statusFilter === tab.id ? ' active' : ''}`}
             >
@@ -319,15 +322,16 @@ export const QueueSidebar = memo(function QueueSidebar(props: QueueSidebarProps)
               </select>
               <select value={signalFilter} onChange={(e) => onSignalFilter(e.target.value)} aria-label="按信号筛选">
                 <option value="ALL">全部商机信号</option>
-                <option value="LOCAL_MARKET_TOP_50">本国凝珠榜 Top 10–50</option>
+                <option value="LOCAL_MARKET_TOP_50">凝珠样本综合排名前 50</option>
+                <option value="SOURCING_REQUEST">官网寻源或询价</option>
                 <option value="ANY_REVIEW_PAIN">任意质量差评痛点</option>
                 <option value="COMPLIANCE_RECALL_WINDOW">CPSC 召回/童锁合规</option>
                 <option value="HIRING_SUPPLY_CHAIN">在招供应链/包装岗</option>
-                <option value="AD_SCALING_MOMENTUM">Meta 广告放量中</option>
+                <option value="AD_SCALING_MOMENTUM">Meta 广告库记录</option>
                 <option value="AMAZON_NEW_RELEASE_SURGE">Amazon 新品榜飙升</option>
                 <option value="TRADE_SHOW_BUYER">PLMA/ISSA 展会买方</option>
                 <option value="STOCKOUT_DELAY">独立站主力 SKU 缺货</option>
-                <option value="TRADING_CO_IMPORTER">提单外贸中间商替换</option>
+                <option value="TRADING_CO_IMPORTER">提单发货方疑似贸易商</option>
                 <option value="TRADEMARK_FILING">USPTO 003 新商标</option>
                 <option value="FUNDING_EXPANSION">融资/新品扩张动态</option>
                 <option value="CATEGORY_GAP">洗衣片扩凝珠缺口</option>
@@ -339,7 +343,7 @@ export const QueueSidebar = memo(function QueueSidebar(props: QueueSidebarProps)
                 aria-label="按联系人筛选"
               >
                 <option value="">全部联系人</option>
-                <option value="dm_verified">仅看实名高管邮箱</option>
+                <option value="dm_verified">仅看在职决策人可达邮箱</option>
                 <option value="true">任意有效邮箱</option>
               </select>
               {activeChips.length > 0 && (
@@ -375,7 +379,7 @@ export const QueueSidebar = memo(function QueueSidebar(props: QueueSidebarProps)
         )}
       </div>
 
-      <div className={`queue-list${loadingList && items.length > 0 ? ' is-refreshing' : ''}`}>
+      <div ref={listRef} className={`queue-list${loadingList && items.length > 0 ? ' is-refreshing' : ''}`}>
         {loadingList && items.length === 0 ? (
           <div aria-busy="true" aria-label="正在装载商机">
             {[0, 1, 2, 3, 4, 5].map((i) => (
@@ -416,7 +420,7 @@ export const QueueSidebar = memo(function QueueSidebar(props: QueueSidebarProps)
             </div>
           </div>
         ) : (
-          items.map((item) => (
+          visibleItems.map((item) => (
             <QueueRow
               key={item.id}
               item={item}

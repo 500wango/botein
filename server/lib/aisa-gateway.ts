@@ -566,7 +566,7 @@ export interface AisaTradeShipmentRow {
   shipperCountry: string;
   hsCode: string;
   productDesc: string;
-  teu: number;
+  teu: number | null;
   weightKg: number | null;
   arrivalDate: string | null;
   sourceRef: string;
@@ -581,13 +581,13 @@ export function parseAisaTradeShipmentsResponse(payload: unknown): AisaTradeShip
   for (const row of data) {
     const importerObj = (row.importer || row.consignee || {}) as { name?: string; country?: string; id?: string };
     const exporterObj = (row.exporter || row.shipper || {}) as { name?: string; country?: string; id?: string };
-    const consignee = String(importerObj.name || row.brand || '').trim();
-    const shipper = String(exporterObj.name || 'Unknown Overseas Shipper').trim();
+    const consignee = String(importerObj.name || '').trim();
+    const shipper = String(exporterObj.name || '').trim();
     if (!consignee || consignee.length < 3) continue;
 
     const hsRaw = Array.isArray(row.hs_codes) ? String(row.hs_codes[0] || '').trim() : String(row.hs_code || '').trim();
     const desc = String(row.description_full || row.description || row.product || '').trim();
-    const teuNum = Number(row.teu ?? row.container_count ?? 1);
+    const teuNum = Number(row.teu ?? row.teu_count);
     const weightNum = Number(row.weight_kg ?? row.gross_weight_kg ?? NaN);
     const dateStr = typeof row.date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(row.date) ? row.date.slice(0, 10) : null;
     const bol = String(row.bill_of_lading || row.id || '').trim();
@@ -596,10 +596,10 @@ export function parseAisaTradeShipmentsResponse(payload: unknown): AisaTradeShip
       importerId: typeof importerObj.id === 'string' && importerObj.id.trim() ? importerObj.id.trim() : undefined,
       consignee,
       shipper,
-      shipperCountry: String(exporterObj.country || 'CN').slice(0, 40),
+      shipperCountry: String(exporterObj.country || '').slice(0, 40),
       hsCode: hsRaw.slice(0, 30),
       productDesc: desc.slice(0, 500),
-      teu: Number.isFinite(teuNum) && teuNum > 0 ? teuNum : 1,
+      teu: Number.isFinite(teuNum) && teuNum > 0 ? teuNum : null,
       weightKg: Number.isFinite(weightNum) && weightNum > 0 ? weightNum : null,
       arrivalDate: dateStr,
       sourceRef: bol ? `AISA_TRADE_BOL:${bol}` : 'AISA_GLOBAL_TRADE_API',

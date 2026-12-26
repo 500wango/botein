@@ -521,13 +521,10 @@ async function tryIcypeasEnrichForNamedExecs(
     source_url: string;
   }>(
     `SELECT id, full_name, job_title, seniority_role, linkedin_url, source_url
-     FROM contacts
-     WHERE workspace_id = $1 AND brand_id = $2
-       AND email = ''
-       AND COALESCE(rejected_by_user, FALSE) = FALSE
-       AND COALESCE(tenure_status, 'UNCONFIRMED') <> 'LIKELY_DEPARTED'
+     FROM eligible_contacts
+     WHERE workspace_id = $1 AND brand_id = $2 AND email = ''
        AND seniority_role IN ('FOUNDER', 'OPS_SUPPLY_CHAIN', 'SOURCING', 'PRODUCT_DEV', 'BUYER')
-     ORDER BY COALESCE(confidence_score, 50) DESC, (seniority_role = 'FOUNDER') DESC, (linkedin_url <> '') DESC, created_at ASC
+     ORDER BY (tenure_status = 'ACTIVE_CONFIRMED') DESC, (seniority_role IN ('SOURCING','BUYER')) DESC, confidence_score DESC, (linkedin_url <> '') DESC, created_at ASC
      LIMIT 3`,
     [workspaceId, brandId],
   );
@@ -657,13 +654,10 @@ async function tryFullEnrichWaterfallForNamedExecs(
     source_url: string;
   }>(
     `SELECT id, full_name, job_title, seniority_role, linkedin_url, source_url
-     FROM contacts
-     WHERE workspace_id = $1 AND brand_id = $2
-       AND email = ''
-       AND COALESCE(rejected_by_user, FALSE) = FALSE
-       AND COALESCE(tenure_status, 'UNCONFIRMED') <> 'LIKELY_DEPARTED'
+     FROM eligible_contacts
+     WHERE workspace_id = $1 AND brand_id = $2 AND email = ''
        AND seniority_role IN ('FOUNDER', 'OPS_SUPPLY_CHAIN', 'SOURCING', 'PRODUCT_DEV', 'BUYER')
-     ORDER BY COALESCE(confidence_score, 50) DESC, (seniority_role = 'FOUNDER') DESC, (linkedin_url <> '') DESC, created_at ASC
+     ORDER BY (tenure_status = 'ACTIVE_CONFIRMED') DESC, (seniority_role IN ('SOURCING','BUYER')) DESC, confidence_score DESC, (linkedin_url <> '') DESC, created_at ASC
      LIMIT 3`,
     [workspaceId, brandId],
   );
@@ -794,11 +788,11 @@ async function tryProspeoEnrichForNamedExecs(
     linkedin_url: string;
   }>(
     `SELECT id, full_name, job_title, seniority_role, linkedin_url
-     FROM contacts
+     FROM eligible_contacts
      WHERE workspace_id = $1 AND brand_id = $2
        AND email = ''
        AND seniority_role IN ('FOUNDER', 'OPS_SUPPLY_CHAIN', 'SOURCING', 'PRODUCT_DEV', 'BUYER')
-     ORDER BY (seniority_role = 'FOUNDER') DESC, (linkedin_url <> '') DESC, created_at ASC
+     ORDER BY (tenure_status = 'ACTIVE_CONFIRMED') DESC, (seniority_role IN ('SOURCING','BUYER')) DESC, (linkedin_url <> '') DESC, created_at ASC
      LIMIT 3`,
     [workspaceId, brandId],
   );
@@ -1144,12 +1138,10 @@ async function discoverLinkedinProfilesForBrand(
     source_url: string;
   }>(
     `SELECT full_name, job_title, email, deliverability, source_url
-     FROM contacts
-     WHERE workspace_id = $1 AND brand_id = $2
-       AND linkedin_url = ''
-       AND COALESCE(rejected_by_user, FALSE) = FALSE
+     FROM eligible_contacts
+     WHERE workspace_id = $1 AND brand_id = $2 AND linkedin_url = ''
        AND seniority_role IN ('FOUNDER', 'OPS_SUPPLY_CHAIN', 'SOURCING', 'PRODUCT_DEV', 'BUYER')
-     ORDER BY (seniority_role = 'FOUNDER') DESC, (email <> '') DESC, created_at ASC
+     ORDER BY (seniority_role IN ('SOURCING','BUYER')) DESC, (email <> '') DESC, created_at ASC
      LIMIT 3`,
     [workspaceId, brand.id],
   );
@@ -1181,7 +1173,7 @@ async function discoverLinkedinProfilesForBrand(
         const found = person.fullName.toLowerCase().split(/\s+/);
         if (found[0] !== name[0] || found.at(-1) !== name.at(-1)) continue;
 
-        const tenureEval = evaluateExecutiveTenureFromHits(exec.full_name, searchHint, brand.domain, [hit]);
+        const tenureEval = evaluateExecutiveTenureFromHits(exec.full_name, searchHint, brand.domain, revHits);
         const mappedRole = mapTitleToSeniority(exec.job_title || '');
         if (mappedRole === 'OTHER_IRRELEVANT') continue;
 
@@ -1195,8 +1187,8 @@ async function discoverLinkedinProfilesForBrand(
           sourceProvider: 'LINKEDIN_PUBLIC_INDEX',
           sourceUrl: exec.source_url || parsedLi.url,
           tenureStatus: tenureEval.status,
-          confidenceScore: tenureEval.status === 'LIKELY_DEPARTED' ? 25 : 82,
-          verificationNotes: tenureEval.status === 'LIKELY_DEPARTED' ? 'LinkedIn 履历疑似已离职' : '实名高管 LinkedIn 反查核验通过',
+          confidenceScore: tenureEval.status === 'LIKELY_DEPARTED' ? 25 : tenureEval.status === 'ACTIVE_CONFIRMED' ? 82 : 60,
+          verificationNotes: tenureEval.evidence || 'LinkedIn 任职待核实',
         });
         foundCount++;
         break;
@@ -1210,10 +1202,8 @@ async function discoverLinkedinProfilesForBrand(
   const liExecCount = Number(
     (
       await pool.query<{ cnt: string }>(
-        `SELECT COUNT(*)::text AS cnt FROM contacts
-         WHERE workspace_id = $1 AND brand_id = $2
-           AND linkedin_url <> ''
-           AND COALESCE(rejected_by_user, FALSE) = FALSE
+        `SELECT COUNT(*)::text AS cnt FROM eligible_contacts
+         WHERE workspace_id = $1 AND brand_id = $2 AND linkedin_url <> ''
            AND seniority_role IN ('FOUNDER', 'OPS_SUPPLY_CHAIN', 'SOURCING', 'PRODUCT_DEV', 'BUYER')`,
         [workspaceId, brand.id],
       )
@@ -1284,41 +1274,23 @@ async function discoverLinkedinProfilesForBrand(
 
       for (const cand of candidates) {
         const v = verdicts?.get(cand.id);
-        if (v) {
-          if (!v.belongsToBrand || v.role === 'OTHER_IRRELEVANT' || v.confidence < 60) {
-            continue;
-          }
-          await upsertContact(pool, workspaceId, brand.id, {
-            fullName: cand.fullName,
-            jobTitle: cand.jobTitle,
-            seniorityRole: v.role,
-            email: '',
-            deliverability: 'LINKEDIN_ONLY',
-            linkedinUrl: cand.url,
-            sourceProvider: 'LINKEDIN_PUBLIC_INDEX',
-            sourceUrl: cand.url,
-            confidenceScore: v.isCurrentEmployee ? v.confidence : Math.min(20, v.confidence),
-            tenureStatus: v.isCurrentEmployee ? 'ACTIVE_CONFIRMED' : 'LIKELY_DEPARTED',
-            verificationNotes: `AI 归属核验 (${v.confidence}%): ${v.reason}`,
-          });
-          foundCount++;
-        } else {
-          // Graceful deterministic fallback when LLM is unavailable
-          await upsertContact(pool, workspaceId, brand.id, {
-            fullName: cand.fullName,
-            jobTitle: cand.jobTitle,
-            seniorityRole: cand.mappedRole,
-            email: '',
-            deliverability: 'LINKEDIN_ONLY',
-            linkedinUrl: cand.url,
-            sourceProvider: 'LINKEDIN_PUBLIC_INDEX',
-            sourceUrl: cand.url,
-            confidenceScore: 68,
-            tenureStatus: 'UNCONFIRMED',
-            verificationNotes: 'LinkedIn 公开索引 (规则门禁通过)',
-          });
-          foundCount++;
-        }
+        if (v && (!v.belongsToBrand || v.role === 'OTHER_IRRELEVANT' || v.confidence < 60)) continue;
+        const evidence = evaluateExecutiveTenureFromHits(cand.fullName, searchHint, brand.domain, hits);
+        const tenure = v?.isCurrentEmployee === false ? 'LIKELY_DEPARTED' : evidence.status;
+        await upsertContact(pool, workspaceId, brand.id, {
+          fullName: cand.fullName,
+          jobTitle: cand.jobTitle,
+          seniorityRole: v?.role ?? cand.mappedRole,
+          email: '',
+          deliverability: 'LINKEDIN_ONLY',
+          linkedinUrl: cand.url,
+          sourceProvider: 'LINKEDIN_PUBLIC_INDEX',
+          sourceUrl: cand.url,
+          confidenceScore: tenure === 'LIKELY_DEPARTED' ? 20 : v?.confidence ?? 68,
+          tenureStatus: tenure,
+          verificationNotes: v?.isCurrentEmployee === false ? v.reason : evidence.evidence || 'LinkedIn 任职待核实',
+        });
+        foundCount++;
       }
     } catch {
       // best-effort LinkedIn executive search
@@ -1427,7 +1399,7 @@ async function tryAisaContactWaterfall(
        AND COALESCE(tenure_status, 'UNCONFIRMED') <> 'LIKELY_DEPARTED'
        AND (email = '' OR deliverability IN ('INVALID', 'UNCHECKED', 'LINKEDIN_ONLY'))
        AND seniority_role IN ('FOUNDER', 'OPS_SUPPLY_CHAIN', 'SOURCING', 'PRODUCT_DEV', 'BUYER')
-     ORDER BY COALESCE(confidence_score, 50) DESC, (seniority_role = 'FOUNDER') DESC, (linkedin_url <> '') DESC
+     ORDER BY (tenure_status = 'ACTIVE_CONFIRMED') DESC, (seniority_role IN ('SOURCING','BUYER')) DESC, confidence_score DESC, (linkedin_url <> '') DESC
      LIMIT 3`,
     [workspaceId, brandId],
   );
@@ -1982,7 +1954,7 @@ export async function runPeopleWaterfallForBrand(
          AND COALESCE(rejected_by_user, FALSE) = FALSE
          AND COALESCE(tenure_status, 'UNCONFIRMED') <> 'LIKELY_DEPARTED'
          AND seniority_role IN ('FOUNDER', 'OPS_SUPPLY_CHAIN', 'SOURCING', 'PRODUCT_DEV', 'BUYER')
-       ORDER BY COALESCE(confidence_score, 50) DESC, (seniority_role = 'FOUNDER') DESC, (linkedin_url <> '') DESC, created_at ASC
+       ORDER BY (tenure_status = 'ACTIVE_CONFIRMED') DESC, (seniority_role IN ('SOURCING','BUYER')) DESC, confidence_score DESC, (linkedin_url <> '') DESC, created_at ASC
        LIMIT 2`,
       [workspaceId, brand.id],
     );
@@ -2178,9 +2150,8 @@ export async function verifyOpportunityContacts(
       verified_at: string | null;
     }>(
       `SELECT id, full_name, job_title, seniority_role, email, deliverability, linkedin_url, source_url, tenure_status, verified_at
-       FROM contacts
-       WHERE workspace_id = $1 AND brand_id = $2 AND COALESCE(rejected_by_user, FALSE) = FALSE
-       ORDER BY created_at ASC`,
+       FROM eligible_contacts WHERE workspace_id = $1 AND brand_id = $2
+       ORDER BY (seniority_role IN ('SOURCING','BUYER')) DESC, confidence_score DESC, created_at ASC`,
       [workspaceId, brandId],
     )
   ).rows;
@@ -2199,18 +2170,14 @@ export async function verifyOpportunityContacts(
   let domainCatchAll = false;
   let brandSmtpMailboxCheckOk = false;
 
-  // 1. Verify contact emails (skip already-DELIVERABLE, already-INVALID, recently-verified <7d, GENERIC_FALLBACK & LIKELY_DEPARTED to prevent re-burning credits)
+  // 1. Only recheck eligible contacts whose email still needs verification.
   const SEVEN_DAYS_MS = 7 * 86_400_000;
   const nowMs = Date.now();
   const emailContacts = contacts.filter((c) => {
     if (!c.email || isCustomerSupportEmail(c.email)) return false;
-    if (c.seniority_role === 'GENERIC_FALLBACK' || c.tenure_status === 'LIKELY_DEPARTED') return false;
+    if (c.seniority_role === 'GENERIC_FALLBACK') return false;
     if (c.deliverability === 'DELIVERABLE') {
       deliverable++;
-      return false;
-    }
-    if (c.deliverability === 'INVALID') {
-      invalid++;
       return false;
     }
     if (c.verified_at) {
@@ -2435,14 +2402,16 @@ export async function verifyOpportunityContacts(
   // 5. Current-company tenure cross-check for top 2 named key executives & persist directly on `contacts`
   const brandHint = deriveBrandSearchHint(brandRow.canonical_name, brandDomain || null);
   const tenureChecks: OpportunityContactVerificationReport['tenureChecks'] = {};
-  const tenureTargets = contacts
-    .filter(
-      (c) =>
-        ['FOUNDER', 'OPS_SUPPLY_CHAIN', 'SOURCING', 'PRODUCT_DEV', 'BUYER'].includes(c.seniority_role) &&
-        c.full_name.trim().split(/\s+/).length >= 2 &&
-        !/^(founder|executive|wholesale|storefront|operations)/i.test(c.full_name.trim()),
-    )
-    .slice(0, 2);
+  // Read current eligibility after the email checks above. Spend the two lookups on actual buyers first.
+  const tenureTargets = (await pool.query<{ id: string; full_name: string }>(
+    `SELECT id, full_name FROM eligible_contacts
+     WHERE workspace_id = $1 AND brand_id = $2
+       AND seniority_role IN ('FOUNDER','OPS_SUPPLY_CHAIN','SOURCING','PRODUCT_DEV','BUYER')
+       AND trim(full_name) ~ '[[:space:]]' AND full_name !~* '^(founder|executive|wholesale|storefront|operations|decision maker|business contact)'
+     ORDER BY (tenure_status = 'UNCONFIRMED') DESC, (seniority_role IN ('SOURCING','BUYER')) DESC,
+              (deliverability = 'DELIVERABLE') DESC, confidence_score DESC, id LIMIT 2`,
+    [workspaceId, brandId],
+  )).rows;
 
   await Promise.all(
     tenureTargets.map(async (exec) => {
@@ -2455,7 +2424,7 @@ export async function verifyOpportunityContacts(
             `UPDATE contacts
              SET tenure_status = $2,
                  confidence_score = CASE WHEN $2 = 'LIKELY_DEPARTED' THEN LEAST(COALESCE(confidence_score, 50), 20) ELSE GREATEST(COALESCE(confidence_score, 50), 85) END
-             WHERE id = $1`,
+             WHERE id = $1 AND NOT rejected_by_user AND tenure_status <> 'LIKELY_DEPARTED'`,
             [exec.id, evalRes.status],
           );
         }

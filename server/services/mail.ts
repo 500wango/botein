@@ -145,14 +145,17 @@ export async function approveAndDispatchMessage(
       subject: string;
       body: string;
       status: string;
+      needs_review: boolean;
     }>(
-      `SELECT id, opportunity_id, contact_id, channel, subject, body, status, step_number, sent_at
-       FROM outreach_messages WHERE id = $1 AND workspace_id = $2 FOR UPDATE`,
+      `SELECT id, opportunity_id, contact_id, channel, subject, body, status, step_number, sent_at,
+              EXISTS (SELECT 1 FROM drafts_needing_review r WHERE r.id = m.id) AS needs_review
+       FROM outreach_messages m WHERE id = $1 AND workspace_id = $2 FOR UPDATE`,
       [messageId, workspaceId],
     );
     const msg = msgRes.rows[0];
     if (!msg) throw new MailError('开发信草稿不存在');
 
+    if (msg.needs_review) throw new MailError('草稿引用的证据已失效，请重写后再发送', 409);
     if (options.mode === 'COPY_ONLY') return { status: msg.status, mode: 'COPY_ONLY', messageIdHeader: '' };
     if (msg.sent_at || !['DRAFT', 'COPIED'].includes(msg.status)) throw new MailError('此邮件已处理，请勿重复发送', 409);
     if (options.mode !== 'COPY_MARK_SENT' && (options.mode !== 'SMTP' || msg.channel !== 'EMAIL')) {
@@ -166,13 +169,13 @@ export async function approveAndDispatchMessage(
       email: string;
       deliverability: string;
     }>(
-      `SELECT c.id, c.email, c.deliverability FROM contacts c
+      `SELECT c.id, c.email, c.deliverability FROM eligible_contacts c
        JOIN opportunities o ON o.brand_id = c.brand_id AND o.workspace_id = c.workspace_id
-       WHERE c.id = $1 AND c.workspace_id = $2 AND o.id = $3 AND NOT c.rejected_by_user FOR UPDATE OF c`,
+       WHERE c.id = $1 AND c.workspace_id = $2 AND o.id = $3 FOR UPDATE OF c`,
       [contactId, workspaceId, msg.opportunity_id],
     );
     const contact = contactRes.rows[0];
-    if (!contact) throw new MailError('联系人不存在');
+    if (!contact) throw new MailError('联系人不存在或已不适合联系，请重新选择');
 
     const nextSubject = options.subject !== undefined ? options.subject.trim() : msg.subject;
     const nextBody = options.body !== undefined ? options.body.trim() : msg.body;

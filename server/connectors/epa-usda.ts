@@ -25,9 +25,10 @@ interface EpaRow {
   Id?: string;
   UPCs?: string;
   fragrance?: string | null;
+  usdaUrl?: string;
 }
 
-/** Supplement EPA Safer Choice with USDA BioPreferred consumer laundry & dishwashing certified brands. */
+/** USDA search snippets identify leads, not certified products. */
 async function discoverUsdaBioPreferredRows(): Promise<EpaRow[]> {
   const out: EpaRow[] = [];
   try {
@@ -37,19 +38,17 @@ async function discoverUsdaBioPreferredRows(): Promise<EpaRow[]> {
     );
     for (const h of hits) {
       const text = `${h.title} ${h.content}`;
-      const companyMatch =
-        text.match(/(?:Company|Manufacturer|Brand)\s*:\s*([A-Z][A-Za-z0-9\s.,&'-]{2,50}?)(?:\s*[|·\-]|$)/i)?.[1]?.trim() ||
-        h.title.split(/\s*[-|–—]\s*/)[0]?.replace(/^USDA BioPreferred\s*/i, '').trim();
+      if (!/^https:\/\/(?:[a-z0-9-]+\.)*biopreferred\.gov\//i.test(h.url) || !/\b(laundry|dishwasher|dishwashing)\b/i.test(text)) continue;
+      const companyMatch = text.match(/(?:Company|Manufacturer|Brand)\s*:\s*([A-Z][A-Za-z0-9\s.,&'-]{2,50}?)(?:\s*[|·]|$)/i)?.[1]?.trim();
       if (!companyMatch || companyMatch.length < 3 || /^biopreferred|catalog|product/i.test(companyMatch)) continue;
       if (isGarbageOrGenericBrandName(companyMatch).isGarbage) continue;
       if (detectGiantParent(companyMatch).isGiant || detectSelfManufacturer(companyMatch).isSelfMfg || detectIndustrialCleaningEntity(companyMatch, text).isIndustrial) continue;
       out.push({
         Name: h.title.slice(0, 140),
         Partner: companyMatch,
-        sector: 'Home',
-        sectorType: /dish/i.test(text) ? 'Automatic Dishwasher Detergents' : 'Laundry Products (USDA BioPreferred)',
-        PartnerSince: 'USDA BioPreferred',
-        Id: `USDA-${companyMatch.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 16)}`,
+        sector: '',
+        sectorType: '',
+        usdaUrl: h.url,
       });
     }
   } catch {
@@ -120,8 +119,10 @@ export async function runEpaRegistrySync(
     });
   let excludedGiants = 0;
   const batch = await scanCandidates(pool, workspaceId, 'EPA_USDA_REGISTRY', partners, maxPartnersToEnrich, errors,
-    ([name, items]) => ({ key: name, name, evidence: items.map(i => JSON.stringify([i.Id, i.Name, i.sectorType, i.UPCs, i.PartnerSince])).sort() }),
-    async ([partnerName, items]) => {
+    ([name, items]) => ({ key: name, name, evidence: items.map(i => JSON.stringify([i.Id, i.Name, i.sectorType, i.UPCs, i.PartnerSince, i.usdaUrl])).sort() }),
+    async ([partnerName, records]) => {
+      const items = records.filter(r => !r.usdaUrl);
+      const usda = records.filter(r => r.usdaUrl);
       const giant = detectGiantParent(partnerName);
       const selfMfg = detectSelfManufacturer(partnerName);
       const industrial = detectIndustrialCleaningEntity(partnerName, items.map((x) => `${x.Name} ${x.sectorType}`).join(' '));
@@ -150,8 +151,9 @@ export async function runEpaRegistrySync(
         partnerName,
         isDistributorBuyer ? 'supermarket private label household laundry' : 'laundry detergent cleaning',
       );
+      if (!items.length && !links.websiteVerified) return;
       const categories = mapEpaCategories(items);
-      const hasPodOrPac = categories.length > 0 || items.some((i) => /\b(pod|pods|pac|pacs|tablet|tablets|tab|tabs|sheet|sheets|beads?|crystals?)\b/i.test(i.Name));
+      const hasPodOrPac = categories.length > 0;
 
       let probed = null;
       if (links.domain) {
@@ -172,6 +174,7 @@ export async function runEpaRegistrySync(
           ? 'A1_NATIVE'
           : 'A2_ADJACENT';
 
+      if (!items.length && !probed) return;
       const brand = probed
         ? { id: probed.brandId, created: probed.created, icpSegment: probed.icpSegment }
         : await upsertBrandEntity(pool, workspaceId, {
@@ -191,6 +194,17 @@ export async function runEpaRegistrySync(
         });
       if (['EXCLUDED_GIANT', 'SELF_MANUFACTURER', 'REJECTED'].includes(brand.icpSegment)) return;
       const brandId = brand.id;
+
+      if (usda.length) {
+        await upsertSignal(pool, workspaceId, brandId, {
+          signalType: 'USDA_BIOPREFERRED_HINT', trustTier: 'INFERRED_HYPOTHESIS', severityScore: 6,
+          headline: 'USDA BioPreferred 检索线索，产品认证待核实', summary: usda[0].Name,
+          sourceConnectorType: 'EPA_USDA_REGISTRY', sourceUrl: usda[0].usdaUrl,
+          verbatimQuotes: usda.map(r => ({ quote: r.Name, url: r.usdaUrl })),
+          sampleSize: usda.length, snapshot: true, dedupKey: `usda:${partnerName}`,
+        });
+      }
+      if (!items.length) return brand;
 
       if (targetSegment === 'B_DISTRIBUTOR' && probed?.brandId) {
         await pool.query(
@@ -234,10 +248,10 @@ export async function runEpaRegistrySync(
         severityScore: isDistributorBuyer ? 22 : hasPodOrPac ? 18 : 20,
         sampleSize: items.length,
         headline: isDistributorBuyer
-          ? `EPA Safer Choice 零售商超贴牌渠道 (${items.length} 款家用洗涤在册，${wholesaleCls.label || '连锁商超'})`
+          ? `EPA Safer Choice 名录中的零售企业 (${items.length} 款家用洗涤在册，${wholesaleCls.label || '连锁商超'})`
           : hasPodOrPac
-            ? `EPA Safer Choice 官方名录认证品牌 (${items.length} 款家用衣物/洗碗产品在册，含固体/片剂/凝珠)`
-            : `EPA Safer Choice 家用洗护合规品牌 (${items.length} 款家用洗涤液在册，具备凝珠扩品潜力)`,
+            ? `EPA Safer Choice 名录收录产品 (${items.length} 款家用衣物/洗碗产品在册，含固体/片剂/凝珠)`
+            : `EPA Safer Choice 收录 ${items.length} 款家用洗护产品，凝珠品类待核实`,
         summary: `EPA Safer Choice 精确检索（Partner="${partnerName}"）：${items.slice(0, 3).map((x) => `${x.Name} [${x.sector}/${x.sectorType}]`).join('；')}。`,
         verbatimQuotes,
         sourceConnectorType: 'EPA_USDA_REGISTRY',

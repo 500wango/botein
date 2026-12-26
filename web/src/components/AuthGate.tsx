@@ -1,5 +1,8 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowUpRight, Eye, EyeSlash, ShieldCheck } from '@phosphor-icons/react';
+import { ArrowUpRight } from '@phosphor-icons/react/ArrowUpRight';
+import { Eye } from '@phosphor-icons/react/Eye';
+import { EyeSlash } from '@phosphor-icons/react/EyeSlash';
+import { ShieldCheck } from '@phosphor-icons/react/ShieldCheck';
 import { api } from '../api';
 
 interface AuthGateProps {

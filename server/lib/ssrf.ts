@@ -597,13 +597,16 @@ export function extractHtmlMetadata(html: string): HtmlMetadata {
 
   const contactPaths = new Set<string>();
   const aboutPaths = new Set<string>();
+  let sourcingPath = '';
   for (const m of html.matchAll(/href=["'](\/[a-z0-9/_-]{2,70})["']/gi)) {
     const rawPath = m[1].split('?')[0].split('#')[0].replace(/\/+$/, '');
     if (!rawPath || rawPath === '/' || /\.(?:js|css|png|jpg|svg|pdf|xml|json)$/i.test(rawPath)) continue;
     if (/\/(?:wholesale|stockists?|b2b|retailers?|partners?(?:hips)?|contact(?:-us)?)\b/i.test(rawPath)) {
       contactPaths.add(rawPath);
     }
-    if (/\/(?:about(?:-us)?|our-story|story|faq|faqs|sustainability|manufacturing|mission|impact)\b/i.test(rawPath)) {
+    if (/\/(?:suppliers?|procurement|sourcing|rfqs?|tenders?)\b/i.test(rawPath)) {
+      sourcingPath ||= rawPath;
+    } else if (/\/(?:about(?:-us)?|our-story|story|faq|faqs|sustainability|manufacturing|mission|impact)\b/i.test(rawPath)) {
       aboutPaths.add(rawPath);
     }
   }
@@ -621,7 +624,7 @@ export function extractHtmlMetadata(html: string): HtmlMetadata {
     reviewWidgetConfig,
     discoveredSubpaths: {
       contactPaths: [...contactPaths].slice(0, 6),
-      aboutPaths: [...aboutPaths].slice(0, 8),
+      aboutPaths: [sourcingPath, ...aboutPaths].filter(Boolean).slice(0, 8),
     },
   };
 }

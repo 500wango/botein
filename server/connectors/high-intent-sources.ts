@@ -269,7 +269,7 @@ export async function enrichBrandMetaAdLibrary(
     [
       brand.id,
       JSON.stringify({
-        ...(adCount !== null ? { meta_active_ads: adCount } : {}),
+        meta_active_ads: adCount,
         ...(parsed.pageId ? { meta_page_id: parsed.pageId } : {}),
         meta_ad_library_url: parsed.sampleUrl,
         ...(usedBrowser ? { meta_browser_verified: true } : {}),
@@ -279,14 +279,13 @@ export async function enrichBrandMetaAdLibrary(
 
   await upsertSignal(pool, workspaceId, brand.id, {
     signalType: 'AD_SCALING_MOMENTUM',
-    trustTier: usedBrowser && adCount !== null ? 'STRUCTURED_FACT' : 'AGGREGATED_SIGNAL',
-    severityScore: isHighVelocity ? 23 : adCount !== null ? 19 : 17,
+    snapshot: true,
+    trustTier: adCount === null ? 'INFERRED_HYPOTHESIS' : usedBrowser ? 'STRUCTURED_FACT' : 'AGGREGATED_SIGNAL',
+    severityScore: isHighVelocity ? 23 : adCount !== null ? 19 : 0,
     sampleSize: adCount ?? 1,
-    headline: isHighVelocity
-      ? `Meta Ad Library 强放量投放中（实测 ${adCount} 条美国活跃广告，现金流充沛且需防断货二供）`
-      : adCount !== null
-        ? `Meta Ad Library 持续投放获客中（实测命中 ${adCount} 条创意广告）`
-        : `Meta Ad Library 已核实官方广告主主页 (Page #${parsed.pageId})，支持一键查看实时在投素材`,
+    headline: adCount === null
+      ? '仅定位 Meta 广告主主页，投放数量待核实'
+      : `Meta 广告库检索命中 ${adCount} 条广告，投放趋势待核实`,
     summary: `已为「${displayName}」定位实时可访问的 Meta Ad Library 广告主/检索入口${usedBrowser ? '（已通过 CloakBrowser 实时渲染核验）' : '（已过滤失效单条广告链接）'}，便于核验当前买量节奏。`,
     verbatimQuotes: [{ quote: parsed.excerpt, url: parsed.sampleUrl }],
     sourceConnectorType: 'META_AD_LIBRARY_RADAR',
@@ -308,7 +307,7 @@ export async function runMetaAdLibraryRadar(
   let qualified = 0;
   let excludedGiants = 0;
 
-  // Target active A1/A2 brands that don't yet have an AD_SCALING_MOMENTUM signal
+  // Revisit old observations instead of treating a page lookup as permanent ad evidence.
   const targets = await pool.query<{
     id: string;
     canonical_name: string;
@@ -323,6 +322,7 @@ export async function runMetaAdLibraryRadar(
        AND NOT EXISTS (
          SELECT 1 FROM commercial_signals s
          WHERE s.workspace_id = $1 AND s.brand_id = b.id AND s.signal_type = 'AD_SCALING_MOMENTUM'
+           AND s.observed_at >= NOW() - INTERVAL '30 days'
        )
      ORDER BY o.total_score DESC
      LIMIT $2`,
@@ -338,7 +338,7 @@ export async function runMetaAdLibraryRadar(
     });
     if (res.error) errors.push(res.error);
     if (res.matched) {
-      qualified++;
+      if (res.activeAdCount !== null) qualified++;
       brandIds.push(b.id);
     }
   }

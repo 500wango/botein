@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowsClockwise, ChartBar, MagnifyingGlass, Prohibit, TrendUp } from '@phosphor-icons/react';
+import { ArrowsClockwise } from '@phosphor-icons/react/ArrowsClockwise';
+import { ChartBar } from '@phosphor-icons/react/ChartBar';
+import { MagnifyingGlass } from '@phosphor-icons/react/MagnifyingGlass';
+import { Prohibit } from '@phosphor-icons/react/Prohibit';
+import { TrendUp } from '@phosphor-icons/react/TrendUp';
 import { api, type OpportunityListItem, type SourceConnectorView } from '../api';
 import { fetchCached, getCached, invalidateCache } from '../lib/cache';
 

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type pg from 'pg';
 import { EUROPEAN_MARKET_CODES } from '../lib/country-markets.ts';
+import { doesCustomsConsigneeMatchBrand, isHouseholdCleaningCustomsCargo } from '../lib/entity-gate.ts';
 import { getPool } from './pool.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -16,6 +17,22 @@ export async function ensureSchemaAndSeed(pool: pg.Pool = getPool()): Promise<{ 
   const schemaPath = path.join(__dirname, 'schema.sql');
   const ddl = await fs.readFile(schemaPath, 'utf8');
   await pool.query(ddl);
+
+  // Apply the same cargo and identity gates to pre-migration rows, without changing their raw values.
+  const legacy = await pool.query(`
+    SELECT s.id, s.consignee_raw, s.hs_code, s.product_desc, b.canonical_name, b.aliases
+    FROM customs_shipments s JOIN brands b ON b.workspace_id = s.workspace_id AND b.id = s.brand_id
+    WHERE s.evidence_state = 'PENDING'`);
+  if (legacy.rowCount) {
+    const matched = legacy.rows.filter(s =>
+      doesCustomsConsigneeMatchBrand(s.consignee_raw, s.canonical_name, s.aliases) &&
+      isHouseholdCleaningCustomsCargo(s.hs_code, s.product_desc, s.consignee_raw));
+    await pool.query(
+      `UPDATE customs_shipments SET evidence_state = CASE WHEN id = ANY($1::uuid[]) THEN 'LEGACY_MATCH' ELSE 'UNMATCHED' END
+       WHERE evidence_state = 'PENDING' AND id = ANY($2::uuid[])`,
+      [matched.map(s => s.id), legacy.rows.map(s => s.id)],
+    );
+  }
 
   // Ensure icp_segment, contacts seniority_role, outreach_messages & mail_accounts columns match v2.2+
   await pool.query(`
@@ -33,10 +50,6 @@ export async function ensureSchemaAndSeed(pool: pg.Pool = getPool()): Promise<{ 
       ALTER TABLE outreach_messages ADD COLUMN IF NOT EXISTS persona_angle TEXT NOT NULL DEFAULT '';
       ALTER TABLE outreach_messages ADD COLUMN IF NOT EXISTS pitch_language TEXT NOT NULL DEFAULT 'en';
       ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS daily_send_limit INTEGER NOT NULL DEFAULT 40;
-      ALTER TABLE contacts ADD COLUMN IF NOT EXISTS confidence_score INTEGER NOT NULL DEFAULT 50;
-      ALTER TABLE contacts ADD COLUMN IF NOT EXISTS tenure_status TEXT NOT NULL DEFAULT 'UNCONFIRMED';
-      ALTER TABLE contacts ADD COLUMN IF NOT EXISTS verification_notes TEXT NOT NULL DEFAULT '';
-      ALTER TABLE contacts ADD COLUMN IF NOT EXISTS rejected_by_user BOOLEAN NOT NULL DEFAULT FALSE;
     END $$;
   `);
 
@@ -229,7 +242,7 @@ export async function ensureSchemaAndSeed(pool: pg.Pool = getPool()): Promise<{ 
     },
     {
       type: 'EPA_USDA_REGISTRY',
-      name: '美国 EPA Safer Choice 官方获证品牌与商用采购库',
+      name: 'EPA Safer Choice 产品名录 / USDA BioPreferred 检索线索',
       layer: 'L1_SEED_COMPLIANCE',
       cost_tier: 'FREE',
       enabled: true,

@@ -40,6 +40,7 @@ import {
   detectGiantParent,
   detectIndustrialCleaningEntity,
   detectSelfManufacturer,
+  extractSourcingRequest,
   detectWholesaleBuyerEntity,
   doesCustomsConsigneeMatchBrand,
   inferMarketCountry,
@@ -497,6 +498,13 @@ test('2b. SEC Form D parser, SPV exclusion, Name-to-Email permutator, Catch-All 
   `);
   assert.deepEqual(meta.linkedinCompanyUrls, ['https://www.linkedin.com/company/liveblueland']);
   assert.deepEqual(meta.linkedinPersonUrls, ['https://www.linkedin.com/in/john-mascari']);
+
+  // A buyer requesting private label production is not a factory offering quotes.
+  const rfq = 'We are seeking a private label manufacturer for laundry pods.';
+  const supplierUrl = 'https://cleanwavehome.com/suppliers';
+  assert.equal(detectSelfManufacturer('CleanWave', 'cleanwavehome.com', rfq).isSelfMfg, false);
+  assert.equal(extractSourcingRequest(rfq, supplierUrl, 'cleanwavehome.com')?.signalType, 'SOURCING_REQUEST');
+  assert.equal(extractSourcingRequest('We invite you to request a quote for our laundry pods.', supplierUrl, 'cleanwavehome.com'), null);
 
   // Brand search hint prefers consumer domain stem for holding entities and URL normalizer blocks /posts/
   assert.equal(deriveBrandSearchHint("Cot'n Wash, Inc.", 'dropps.com'), 'dropps');
@@ -1097,7 +1105,9 @@ test('2d. Global 63-Country Top 10-50 Local Pod Ranking Engine, Multi-Language G
     });
     const deScore = await recalculateBrandOpportunity(pool, wsId, deBrand.id);
     assert.ok(deScore && deScore.icpFitScore >= 28, 'Activated DE Top-50 local brand should receive full ICP fit without market penalty');
-    assert.ok(deScore && deScore.supplyOpennessScore >= 20, 'Top-50 local challenger should get high supply openness');
+    assert.equal(deScore.supplyOpennessScore, 0);
+    assert.equal(deScore.timingSignalScore, 0);
+    assert.equal(deScore.targetStatus, 'WATCHLIST');
   } finally {
     await pool.query('DELETE FROM workspaces WHERE id = $1', [wsId]);
   }
@@ -1230,6 +1240,7 @@ test('3. PostgreSQL 16 v2 Pipeline: pg_trgm entity resolution, 4D scoring, Solut
     });
     const execContactId = await upsertContact(pool, wsId, brand.id, {
       fullName: 'Maya Lin',
+      tenureStatus: 'ACTIVE_CONFIRMED',
       jobTitle: 'VP of Supply Chain',
       seniorityRole: 'OPS_SUPPLY_CHAIN',
       email: 'maya@cleanwavehome.com',
@@ -1285,11 +1296,20 @@ test('3. PostgreSQL 16 v2 Pipeline: pg_trgm entity resolution, 4D scoring, Solut
     assert.match(pitch.body, /cold washes|dissolution|4-chamber/i);
     assert.ok(pitch.linkedinNote.length <= 290);
 
-    // Step F: Suppression blocks dispatch even on DELIVERABLE email
+    // Step F: Re-check eligibility even for a saved draft with a DELIVERABLE email
     const emailMsg = (
       await pool.query<{ id: string }>("SELECT id FROM outreach_messages WHERE opportunity_id = $1 AND channel = 'EMAIL'", [oppRow.id])
     ).rows[0];
 
+    await pool.query("UPDATE commercial_signals SET headline = '修订后的产品反馈' WHERE sku_id = $1", [skuId]);
+    await assert.rejects(approveAndDispatchMessage(pool, wsId, emailMsg.id, 'Tester', { mode: 'COPY_MARK_SENT' }), /证据已失效/);
+    await generateOpportunityPitch(pool, wsId, oppRow.id);
+    assert.equal((await pool.query('SELECT id FROM drafts_needing_review WHERE workspace_id = $1', [wsId])).rowCount, 0);
+
+    await pool.query("UPDATE contacts SET tenure_status = 'LIKELY_DEPARTED' WHERE id = $1", [execContactId]);
+    assert.equal(await generateOpportunityPitch(pool, wsId, oppRow.id, { contactId: execContactId }), null);
+    await assert.rejects(approveAndDispatchMessage(pool, wsId, emailMsg.id, 'Tester', { mode: 'COPY_MARK_SENT' }), /重新选择/);
+    await pool.query("UPDATE contacts SET tenure_status = 'ACTIVE_CONFIRMED' WHERE id = $1", [execContactId]);
     await pool.query(
       `INSERT INTO suppression_list (workspace_id, email_or_domain, reason) VALUES ($1, 'maya@cleanwavehome.com', 'Test Opt-Out')`,
       [wsId],
@@ -1980,6 +2000,7 @@ test('21. Precision Overhaul & Plan B guards: placeholder/generic emails, SEC ho
   assert.equal(aisaBol[0].consignee, 'EcoSuds Brands LLC');
   assert.equal(aisaBol[0].shipperCountry, 'CN');
   assert.equal(aisaBol[0].hsCode, '340250');
+  assert.equal(aisaBol[0].teu, null);
 
   const aisaTradeCos = parseAisaTradeCompaniesResponse({
     data: [

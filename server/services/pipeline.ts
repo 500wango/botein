@@ -32,7 +32,7 @@ import { discoverExternalPrSocialContacts, lookupSecFormDForBrand } from '../con
 import { isBrowserFetchEnabled } from '../lib/browser-fetch.ts';
 import { mapWithConcurrency } from '../lib/concurrency.ts';
 import type { DiscoveryBatch } from '../lib/discovery.ts';
-import { cleanDisplayBrandName, normalizeDomain, upsertBrandEntity } from '../lib/entity-gate.ts';
+import { cleanDisplayBrandName, normalizeDomain, upsertBrandEntity, upsertSignal } from '../lib/entity-gate.ts';
 import {
   auditBrandWebsiteAndFactory,
   resolveEntityWebsiteAndLinkedin,
@@ -98,7 +98,8 @@ export async function recomputeConnectorAttributionStats(pool: pg.Pool, workspac
         SELECT
           (SELECT count(*) FROM matched_brands WHERE first_touch)::text AS discovered_brands,
           (SELECT count(*) FROM matched_brands WHERE NOT first_touch AND assisted)::text AS assisted_brands,
-          (SELECT count(*) FROM matched_opps WHERE total_score >= 60 AND status <> 'DISQUALIFIED')::text AS qualified_opps,
+          (SELECT count(*) FROM matched_opps WHERE status IN ('READY_FOR_BATTLE','HIGH_FIT_NEEDS_CONTACT')
+            OR (status NOT IN ('DISQUALIFIED','WATCHLIST') AND total_score >= 60))::text AS qualified_opps,
           (SELECT count(*) FROM matched_msgs WHERE status IN ('SENT', 'REPLIED', 'BOUNCED'))::text AS emails_sent,
           (SELECT count(*) FROM matched_msgs WHERE status = 'REPLIED' AND reply_sentiment = 'POSITIVE')::text AS positive_replies,
           (SELECT count(*) FROM matched_msgs WHERE status = 'BOUNCED')::text AS bounces`,
@@ -198,6 +199,7 @@ export async function auditAndPersistBrandWebsiteAndFactory(
 
   const auditMetadata: Record<string, unknown> = {
     website_verified: audit.websiteVerified,
+    sourcing_request_url: audit.websiteVerified ? audit.sourcingRequest?.sourceUrl ?? null : null,
     website_verification_reason: audit.websiteReason,
     factory_audit_status: audit.factoryStatus,
     factory_audit_method: audit.factoryAuditMethod,
@@ -242,6 +244,9 @@ export async function auditAndPersistBrandWebsiteAndFactory(
     [brand.id, audit.domain || null, audit.website, audit.linkedinUrl || '', JSON.stringify(auditMetadata)],
   );
 
+  if (audit.websiteVerified && audit.sourcingRequest) {
+    await upsertSignal(pool, workspaceId, brand.id, audit.sourcingRequest);
+  }
   return audit;
 }
 
@@ -494,8 +499,8 @@ export async function deepDiveTarget(
           } else {
             steps.push(
               audit.websiteVerified
-                ? `官网与自有工厂核验通过：官网 ${audit.domain} 已实测核验 · 未检出自有工厂（${audit.factoryAuditMethod === 'WEBSITE_SUBPAGES' ? `已巡检 ${audit.checkedSubpages.length} 个关于/FAQ子页` : '已核验主页'}）`
-                : `自有工厂核验通过：未检出自有工厂 · 官网未核验（已留空防误配）`,
+                ? `官网 ${audit.domain} 已核验 · 生产模式待核实（${audit.factoryAuditMethod === 'WEBSITE_SUBPAGES' ? `已巡检 ${audit.checkedSubpages.length} 个关于/FAQ子页` : '已核验主页'}）`
+                : `官网未核验 · 生产模式未知`,
             );
           }
         }
@@ -551,7 +556,7 @@ export async function deepDiveTarget(
 
       if (bolCount > 0) {
         steps.push(
-          `海运提单索引命中 ${bolCount} 条进口/供应商记录${isBrowserFetchEnabled() ? '（含 CloakBrowser 深挖）' : ''}`,
+          `海关来源命中 ${bolCount} 条记录或供应商线索${isBrowserFetchEnabled() ? '（含 CloakBrowser 深挖）' : ''}`,
         );
       }
       if (metaAd?.matched) {
@@ -743,8 +748,8 @@ export async function runConnectorSync(
            JOIN brands b ON b.id = o.brand_id
            WHERE o.workspace_id = $1 AND o.status IN ('HIGH_FIT_NEEDS_CONTACT', 'READY_FOR_BATTLE')
              AND b.normalized_domain IS NOT NULL AND b.metadata->>'website_verified' = 'true'
-             AND (SELECT count(*) FROM contacts c WHERE c.brand_id = b.id AND NOT c.rejected_by_user
-                  AND c.email <> '' AND c.deliverability = 'DELIVERABLE' AND c.tenure_status <> 'LIKELY_DEPARTED'
+             AND (SELECT count(*) FROM eligible_contacts c WHERE c.brand_id = b.id
+                  AND c.email <> '' AND c.deliverability = 'DELIVERABLE' AND c.tenure_status = 'ACTIVE_CONFIRMED'
                   AND c.seniority_role IN ('FOUNDER','OPS_SUPPLY_CHAIN','SOURCING','PRODUCT_DEV','BUYER')) < 2
            ORDER BY (o.status = 'HIGH_FIT_NEEDS_CONTACT') DESC, o.total_score DESC LIMIT 12`,
           [workspaceId],

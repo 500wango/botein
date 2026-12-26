@@ -38,7 +38,7 @@ interface RawCustomsRow {
   shipperCountry: string;
   hsCode: string;
   productDesc: string;
-  teu: number;
+  teu: number | null;
   weightKg: number | null;
   arrivalDate: string | null;
   sourceRef?: string;
@@ -121,12 +121,13 @@ async function enrichBrandWithAisaTradeContacts(
   return { contactsUpserted, resolvedDomain };
 }
 
-function pickField(row: Record<string, unknown>, candidates: string[]): string {
+function pickField(row: Record<string, unknown>, candidates: string[], exactOnly = false): string {
   const entries = Object.entries(row);
   for (const cand of candidates) {
     const exact = entries.find(([k]) => k.trim().toLowerCase() === cand);
     if (exact && exact[1] != null && String(exact[1]).trim()) return String(exact[1]).trim();
   }
+  if (exactOnly) return '';
   for (const cand of candidates) {
     const fuzzy = entries.find(([k]) => k.trim().toLowerCase().includes(cand));
     if (fuzzy && fuzzy[1] != null && String(fuzzy[1]).trim()) return String(fuzzy[1]).trim();
@@ -174,8 +175,8 @@ export function parseCustomsSpreadsheet(buffer: Buffer): RawCustomsRow[] {
 
     const hsCode = pickField(r, ['hs_code', 'hs code', 'hscode', 'hs', '税则号', 'hs编码', '海关编码']);
     const productDesc = pickField(r, ['product_desc', 'product', 'description', 'goods', 'cargo', '品名', '货物描述', '产品描述']);
-    const shipperCountry = pickField(r, ['shipper_country', 'origin', 'country', '起运国', '发货国']) || 'CN';
-    const teuRaw = Number(pickField(r, ['teu', 'teu_count', 'containers', '柜量', '箱量']));
+    const shipperCountry = pickField(r, ['shipper_country', 'origin', 'country', '起运国', '发货国']);
+    const teuRaw = Number(pickField(r, ['teu', 'teu_count', 'teu count', '标准箱当量'], true));
     const weightRaw = Number(pickField(r, ['weight_kg', 'weight', 'gross_weight', '重量', '毛重']));
     const arrivalDate = parseDateIso(pickField(r, ['arrival_date', 'date', 'eta', 'port_date', '到港日期', '日期']));
 
@@ -185,12 +186,44 @@ export function parseCustomsSpreadsheet(buffer: Buffer): RawCustomsRow[] {
       shipperCountry: shipperCountry.slice(0, 40),
       hsCode: hsCode.slice(0, 30),
       productDesc: productDesc.slice(0, 500),
-      teu: Number.isFinite(teuRaw) && teuRaw > 0 ? teuRaw : 1,
+      teu: Number.isFinite(teuRaw) && teuRaw > 0 ? teuRaw : null,
       weightKg: Number.isFinite(weightRaw) && weightRaw > 0 ? weightRaw : null,
       arrivalDate,
     });
   }
   return out;
+}
+
+function shipmentFingerprint(r: RawCustomsRow): string {
+  const identity = r.sourceRef?.startsWith('AISA_TRADE_BOL:')
+    ? r.sourceRef
+    : `${normalizeCompanyName(r.consignee)}|${r.shipper.toLowerCase()}|${r.hsCode}|${r.arrivalDate || ''}|${r.productDesc.slice(0, 80)}`;
+  return createHash('sha256').update(identity).digest('hex');
+}
+
+async function saveShipment(pool: pg.Pool, workspaceId: string, brandId: string, r: RawCustomsRow, source?: string) {
+  const fp = shipmentFingerprint(r);
+  const inserted = await pool.query(
+    `INSERT INTO customs_shipments (
+      workspace_id, brand_id, fingerprint, consignee_raw, consignee_normalized, shipper_raw, shipper_type,
+      shipper_country, hs_code, product_desc, teu_count, weight_kg, arrival_date, source_ref, evidence_state
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'REPORTED')
+    ON CONFLICT (workspace_id, fingerprint) DO NOTHING`,
+    [workspaceId, brandId, fp, r.consignee, normalizeCompanyName(r.consignee), r.shipper, classifyShipperType(r.shipper),
+     r.shipperCountry, r.hsCode, r.productDesc, r.teu, r.weightKg, r.arrivalDate, r.sourceRef || source || 'UPLOAD'],
+  );
+  if (inserted.rowCount) return 'inserted';
+
+  // A replay can confirm missing units or reattach an orphan, never move a bill between brands.
+  const updated = await pool.query(
+    `UPDATE customs_shipments SET brand_id = $2,
+       teu_count = COALESCE($4::numeric, teu_count),
+       evidence_state = CASE WHEN $4::numeric IS NOT NULL OR evidence_state = 'REPORTED' THEN 'REPORTED' ELSE 'LEGACY_MATCH' END
+     WHERE workspace_id = $1 AND fingerprint = $3 AND (brand_id IS NULL OR
+       (brand_id = $2 AND $4::numeric IS NOT NULL AND (teu_count IS NULL OR evidence_state <> 'REPORTED')))`,
+    [workspaceId, brandId, fp, r.teu],
+  );
+  return updated.rowCount ? 'updated' : 'existing';
 }
 
 export async function ingestCustomsRows(
@@ -234,7 +267,7 @@ export async function ingestCustomsRows(
 
     // Require at least one row with cleaning-relevant cargo/HS code (prevents food/machinery/electronics leaks)
     const cleanRows = group.rows.filter(
-      (r) => !r.productDesc && !r.hsCode ? true : isHouseholdCleaningCustomsCargo(r.hsCode, r.productDesc, group.rawName),
+      (r) => isHouseholdCleaningCustomsCargo(r.hsCode, r.productDesc, group.rawName),
     );
     if (cleanRows.length === 0) continue;
     group.rows = cleanRows;
@@ -306,54 +339,28 @@ export async function ingestCustomsRows(
     affectedBrandIds.add(brandId);
 
     for (const r of group.rows) {
-      const shipperType = classifyShipperType(r.shipper);
-      const fp = createHash('sha256')
-        .update(`${normConsignee}|${r.shipper.toLowerCase()}|${r.hsCode}|${r.arrivalDate || ''}|${r.productDesc.slice(0, 80)}`)
-        .digest('hex');
-
-      const ins = await pool.query(
-        `INSERT INTO customs_shipments (
-          workspace_id, brand_id, fingerprint, consignee_raw, consignee_normalized,
-          shipper_raw, shipper_type, shipper_country, hs_code, product_desc, teu_count, weight_kg, arrival_date, source_ref
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-        ON CONFLICT (workspace_id, fingerprint) DO NOTHING`,
-        [
-          workspaceId, brandId, fp, r.consignee, normConsignee,
-          r.shipper, shipperType, r.shipperCountry, r.hsCode, r.productDesc,
-          r.teu, r.weightKg, r.arrivalDate, r.sourceRef || options.sourceRef || 'UPLOAD',
-        ],
-      );
-      if (ins.rowCount) {
-        insertedShipments++;
-        changedIds.add(brandId);
-      } else {
-        existingShipments++;
-        // Reattach orphaned records without counting them as new shipments.
-        const linked = await pool.query(
-          `UPDATE customs_shipments SET brand_id = $2
-           WHERE workspace_id = $1 AND fingerprint = $3 AND brand_id IS NULL`,
-          [workspaceId, brandId, fp],
-        );
-        if (linked.rowCount) changedIds.add(brandId);
-      }
+      const result = await saveShipment(pool, workspaceId, brandId, r, options.sourceRef);
+      if (result === 'inserted') insertedShipments++;
+      else existingShipments++;
+      if (result !== 'existing') changedIds.add(brandId);
     }
 
     // One persisted row supplies the quote; totals cover all distinct shipments in scope.
     const { rows: [sample] } = await pool.query<{
       consignee_raw: string; shipper_raw: string; shipper_type: string; hs_code: string;
-      product_desc: string; source_ref: string; tickets: number; teu: string; latest: string | null;
+      product_desc: string; source_ref: string; tickets: number; teu: string | null; latest: string | null;
     }>(
       `SELECT consignee_raw, shipper_raw, shipper_type, hs_code, product_desc, source_ref,
-              (COUNT(*) OVER ())::int AS tickets, SUM(teu_count) OVER () AS teu,
+              (COUNT(*) OVER ())::int AS tickets, CASE WHEN count(teu_count) OVER () = count(*) OVER () THEN SUM(teu_count) OVER () END AS teu,
               (MAX(arrival_date) OVER ())::text AS latest
-       FROM customs_shipments WHERE workspace_id = $1 AND brand_id = $2
+       FROM reported_shipments WHERE workspace_id = $1 AND brand_id = $2
          AND ($3 = '' OR strpos(lower(shipper_raw), $3) > 0)
        ORDER BY (shipper_type = 'TRADING_CO') DESC, arrival_date DESC NULLS LAST, id LIMIT 1`,
       [workspaceId, brandId, peerNeedle],
     );
     if (!sample) continue;
     const trading = sample.shipper_type === 'TRADING_CO';
-    const totals = `${sample.tickets} 票 / ${Number(sample.teu).toFixed(1)} TEU`;
+    const totals = `${sample.tickets} 票 / ${sample.teu === null ? '柜量未知' : `${Number(sample.teu).toFixed(1)} TEU`}`;
     const allDescs = group.rows.map((x) => x.productDesc).join(' ');
     const isBrandedParallelReseller =
       /\b(tide|ariel|downy|gain|persil|huggies|colgate|dove|clorox|lysol|febreze|finish quantum|cascade|pampers)\b/i.test(allDescs) &&
@@ -380,9 +387,9 @@ export async function ingestCustomsRows(
       headline: isBrandedParallelReseller
         ? `海关提单命中大牌成品分销记录（含 Tide/Huggies/Ariel 等品牌成品，非自有贴牌优先）`
         : peerNeedle
-          ? `同行工厂反查证实正从 ${sample.shipper_raw} 进口（${totals}）`
+          ? `同行反查命中发货方 ${sample.shipper_raw}（${totals}）`
           : trading
-            ? `海关提单证实正从外贸中间商 (${sample.shipper_raw}) 进口，累计 ${totals}`
+            ? `海关提单发货方疑似贸易商 (${sample.shipper_raw})，累计 ${totals}`
             : `海关提单累计 ${totals}（发货方：${sample.shipper_raw}）`,
       summary: `最近到港：${sample.latest || '未标明'}；样本 HS 编码：${sample.hs_code || '未标明'}；货物描述：${sample.product_desc || '未标明'}。`,
       verbatimQuotes: [
@@ -445,7 +452,7 @@ const COUNTRY_NAME_TO_ISO: Record<string, string> = {
 
 function normalizeSupplierCountry(raw: string): string {
   const clean = String(raw || '').trim();
-  if (!clean) return 'CN';
+  if (!clean) return '';
   if (/^[A-Z]{2}$/.test(clean)) return clean;
   const mapped = COUNTRY_NAME_TO_ISO[clean.toLowerCase()];
   return mapped || clean.slice(0, 20);
@@ -461,7 +468,7 @@ export function parseImportYetiCompanyPage(
 ): { totalShipments: number | null; suppliers: ParsedImportYetiSupplier[]; hsCodes: string[] } {
   const combined = `${text || ''}\n${html || ''}`;
   const hsCodes = [...new Set([...combined.matchAll(/\b(340[125](?:\.\d{2})?)\b/g)].map((m) => m[1]))];
-  const defaultHs = hsCodes[0] || '3402';
+  const defaultHs = hsCodes[0] || '';
 
   const totalMatch =
     text.match(/(\d{1,3}(?:,\d{3})+|\d{1,5})\s+(?:total\s+)?(?:sea\s+)?shipments?\b/i) ||
@@ -481,7 +488,7 @@ export function parseImportYetiCompanyPage(
     const key = normalizeCompanyName(cleanName);
     if (!key || key.length < 3) return;
     const existing = byKey.get(key);
-    const safeShipments = Number.isFinite(shipments) && shipments > 0 ? Math.round(shipments) : 1;
+    const safeShipments = Number.isFinite(shipments) && shipments > 0 ? Math.round(shipments) : 0;
     if (!existing || safeShipments > existing.shipments) {
       byKey.set(key, {
         supplierName: cleanName,
@@ -497,7 +504,7 @@ export function parseImportYetiCompanyPage(
   for (const m of html.matchAll(
     /"(?:supplier_name|shipper_name|name)"\s*:\s*"([^"]{3,85})"[^{}]{0,220}?"(?:shipments?|total_shipments|shipment_count)"\s*:\s*(\d{1,5})(?:[^{}]{0,180}?"(?:country|country_code|origin)"\s*:\s*"([^"]{2,30})")?/gi,
   )) {
-    addSupplier(m[1], m[3] || 'CN', Number(m[2]), null);
+    addSupplier(m[1], m[3] || '', Number(m[2]), null);
   }
 
   // 2. Rendered anchor tags pointing to `/supplier/<slug>` with strictly bounded per-row tail metadata
@@ -518,8 +525,8 @@ export function parseImportYetiCompanyPage(
     const dateMatch = rowTail.match(/\b(\d{2}\/\d{2}\/20\d{2}|20\d{2}-\d{2}-\d{2})\b/);
     addSupplier(
       rawName,
-      countryMatch?.[1] || 'CN',
-      shipMatch ? Number(shipMatch[1]) : 1,
+      countryMatch?.[1] || '',
+      shipMatch ? Number(shipMatch[1]) : 0,
       dateMatch ? parseDateIso(dateMatch[1]) : null,
     );
   }
@@ -562,7 +569,7 @@ export async function probePublicCustomsIndex(
   // Freshness guard: skip paying AIsa customs API if brand already has recent shipments (<30 days)
   const freshShipRow = (
     await pool.query<{ n: string }>(
-      `SELECT count(*)::text AS n FROM customs_shipments
+      `SELECT count(*)::text AS n FROM reported_shipments
        WHERE workspace_id = $1 AND brand_id = $2
          AND created_at > NOW() - INTERVAL '30 days'`,
       [workspaceId, brandId],
@@ -584,52 +591,26 @@ export async function probePublicCustomsIndex(
         limit: 8,
       });
       if (aisaRes.reason === 'INSUFFICIENT_BALANCE') break;
-      const relevant = aisaRes.rows.filter(
+      const matched = aisaRes.rows.filter(
         (r) =>
           doesCustomsConsigneeMatchBrand(r.consignee, brandName, aliases) &&
           isHouseholdCleaningCustomsCargo(r.hsCode, r.productDesc, r.consignee),
       );
+      const relevant = [...new Map(matched.map(r => [shipmentFingerprint(r), r])).values()];
       if (relevant.length > 0) {
         const tradingRows = relevant.filter((x) => classifyShipperType(x.shipper) === 'TRADING_CO');
         const primary = tradingRows[0] || relevant[0];
-        for (const r of relevant.slice(0, 8)) {
-          const st = classifyShipperType(r.shipper);
-          const fp = createHash('sha256')
-            .update(`${brandId}|${r.shipper.toLowerCase()}|${r.hsCode}|${r.arrivalDate || ''}|${r.sourceRef}`)
-            .digest('hex');
-          await pool.query(
-            `INSERT INTO customs_shipments (
-              workspace_id, brand_id, fingerprint, consignee_raw, consignee_normalized,
-              shipper_raw, shipper_type, shipper_country, hs_code, product_desc, teu_count, arrival_date, source_ref
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-            ON CONFLICT (workspace_id, fingerprint) DO NOTHING`,
-            [
-              workspaceId,
-              brandId,
-              fp,
-              r.consignee || name,
-              normalizeCompanyName(r.consignee || name),
-              r.shipper,
-              st,
-              r.shipperCountry || 'CN',
-              r.hsCode || '3402',
-              r.productDesc.slice(0, 280),
-              r.teu,
-              r.arrivalDate,
-              r.sourceRef,
-            ],
-          );
-        }
+        for (const r of relevant) await saveShipment(pool, workspaceId, brandId, r);
         await upsertSignal(pool, workspaceId, brandId, {
           signalType: tradingRows.length > 0 ? 'TRADING_CO_IMPORTER' : 'OEM_IMPORTER',
           trustTier: 'STRUCTURED_FACT',
           severityScore: tradingRows.length > 0 ? 25 : 22,
-          sampleSize: relevant.length,
+          snapshot: true, sampleSize: relevant.length,
           headline:
             tradingRows.length > 0
-              ? `AIsa 全球海关提单 API 证实正从外贸中间商 (${primary.shipper}) 进口，命中 ${relevant.length} 票`
+              ? `AIsa 提单发货方疑似贸易商 (${primary.shipper})，命中 ${relevant.length} 票`
               : `AIsa 全球海关提单 API 命中 ${relevant.length} 票洗护海运进口记录（发货方：${primary.shipper}）`,
-          summary: `最近到港：${primary.arrivalDate || '近期'}；HS 编码：${primary.hsCode || '3402'}；货描：${primary.productDesc.slice(0, 240)}。`,
+          summary: `样本到港：${primary.arrivalDate || '未知'}；HS 编码：${primary.hsCode || '未知'}；货描：${primary.productDesc.slice(0, 240)}。`,
           verbatimQuotes: relevant.slice(0, 3).map((r) => ({
             quote: `Consignee: ${r.consignee} | Shipper: ${r.shipper} (${r.shipperCountry}) | HS ${r.hsCode} | ${r.productDesc.slice(0, 140)}`,
             url: '',
@@ -673,62 +654,18 @@ export async function probePublicCustomsIndex(
           if (rendered) {
             const parsed = parseImportYetiCompanyPage(rendered.html, rendered.text);
             if (parsed.suppliers.length > 0) {
-              for (const sup of parsed.suppliers.slice(0, 8)) {
-                const supType = classifyShipperType(sup.supplierName);
-                const fp = createHash('sha256')
-                  .update(`${brandId}|${hit.url}|${sup.supplierName.toLowerCase()}`)
-                  .digest('hex');
-                await pool.query(
-                  `INSERT INTO customs_shipments (
-                    workspace_id, brand_id, fingerprint, consignee_raw, consignee_normalized,
-                    shipper_raw, shipper_type, shipper_country, hs_code, product_desc, teu_count, arrival_date, source_ref
-                  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-                  ON CONFLICT (workspace_id, fingerprint) DO NOTHING`,
-                  [
-                    workspaceId,
-                    brandId,
-                    fp,
-                    name,
-                    normalizeCompanyName(name),
-                    sup.supplierName,
-                    supType,
-                    sup.country,
-                    sup.hsCode,
-                    snippet.slice(0, 280),
-                    sup.shipments,
-                    sup.lastDate,
-                    hit.url,
-                  ],
-                );
-              }
-
-              const tradingSups = parsed.suppliers.filter((s) => classifyShipperType(s.supplierName) === 'TRADING_CO');
-              const primarySup = tradingSups[0] || parsed.suppliers[0];
-              const totalObserved = parsed.totalShipments ?? parsed.suppliers.reduce((sum, s) => sum + s.shipments, 0);
-              const topListText = parsed.suppliers
-                .slice(0, 4)
-                .map((s) => `${s.supplierName} (${s.country}, ${s.shipments}票${classifyShipperType(s.supplierName) === 'TRADING_CO' ? '/贸易商' : ''})`)
-                .join('；');
-
+              const samples = parsed.suppliers.slice(0, 4).map(s =>
+                `${s.supplierName}${s.shipments ? ` (${s.shipments} 票)` : ''}`,
+              );
               await upsertSignal(pool, workspaceId, brandId, {
-                signalType: tradingSups.length > 0 ? 'TRADING_CO_IMPORTER' : 'OEM_IMPORTER',
-                trustTier: 'STRUCTURED_FACT',
-                severityScore: tradingSups.length > 0 ? 25 : 22,
-                sampleSize: totalObserved,
-                headline:
-                  tradingSups.length > 0
-                    ? `ImportYeti 深挖证实正从外贸中间商 (${primarySup.supplierName}) 进口，识别 ${parsed.suppliers.length} 家海外供应商`
-                    : `ImportYeti 深挖提取 ${parsed.suppliers.length} 家海外供应商（主力：${primarySup.supplierName}，累计 ${totalObserved} 票）`,
-                summary: `经 CloakBrowser 完整渲染提取 Top 供应商：${topListText}。HS 编码：${parsed.hsCodes.join(', ') || '3402'}。`,
-                verbatimQuotes: parsed.suppliers.slice(0, 3).map((s) => ({
-                  quote: `Supplier: ${s.supplierName} (${s.country}) | ${s.shipments} shipments | HS ${s.hsCode}`,
-                  url: hit.url,
-                })),
-                sourceConnectorType: 'CUSTOMS_BOL_ENGINE',
-                sourceUrl: hit.url,
+                signalType: 'CUSTOMS_INDEX_HINT', trustTier: 'AGGREGATED_SIGNAL', snapshot: true,
+                severityScore: 10, sampleSize: parsed.suppliers.length,
+                headline: `ImportYeti 列出 ${parsed.suppliers.length} 家供应商，未核实单票货物和柜量`,
+                summary: samples.join('；'),
+                verbatimQuotes: samples.map(quote => ({ quote, url: hit.url })),
+                sourceConnectorType: 'CUSTOMS_BOL_ENGINE', sourceUrl: hit.url,
                 dedupKey: `importyeti:${hit.url}`,
               });
-
               foundCount += parsed.suppliers.length;
               break;
             }
@@ -962,6 +899,9 @@ export async function huntPeerFactoryBuyers(
   }
 
   const maxBuyers = Math.max(1, Math.min(15, Number(options.maxBuyers) || 8));
+  const peer = normalizeCompanyName(cleanPeer);
+  if (!peer) throw new Error('请填写可识别的同行公司英文抬头');
+  const matchesPeer = (shipper: string) => normalizeCompanyName(shipper) === peer;
   const importerCountry = (options.importerCountry || '').trim().toUpperCase() || undefined;
   const errors: string[] = [];
   const rows: RawCustomsRow[] = [];
@@ -979,7 +919,7 @@ export async function huntPeerFactoryBuyers(
     throw new Error('AIsa 账户余额不足，请充值后重试');
   }
 
-  const qualifiedCompanies: Array<{ id: string; name: string; website: string; sampleProduct: string }> = [];
+  const qualifiedCompanies: AisaTradeCompanyRow[] = [];
   if (compRes.ok) {
     for (const c of compRes.companies) {
       if (seenCompanyIds.has(c.id)) continue;
@@ -993,7 +933,7 @@ export async function huntPeerFactoryBuyers(
         filteredNonCleaningCount++;
         continue;
       }
-      qualifiedCompanies.push({ id: c.id, name: c.name, website: c.website, sampleProduct: c.sampleProduct });
+      qualifiedCompanies.push(c);
       if (qualifiedCompanies.length >= maxBuyers) break;
     }
   }
@@ -1001,7 +941,11 @@ export async function huntPeerFactoryBuyers(
   for (const comp of qualifiedCompanies) {
     if (isAisaInBalanceCooldown(aisaKey)) break;
     const shipRes = await aisaGetTradeCompanyShipments(pool, workspaceId, aisaKey, comp.id, { limit: 5 });
-    const relevantShips = (shipRes.ok ? shipRes.rows : []).filter((r) => isCleaningRelevantCustomsCargo(r.hsCode, r.productDesc));
+    const relevantShips = (shipRes.ok ? shipRes.rows : []).filter(r =>
+      matchesPeer(r.shipper) && (!r.importerId || r.importerId === comp.id) &&
+      normalizeCompanyName(r.consignee) === normalizeCompanyName(comp.name) &&
+      isCleaningRelevantCustomsCargo(r.hsCode, r.productDesc, r.consignee),
+    );
 
     if (relevantShips.length > 0) {
       const norm = normalizeCompanyName(comp.name);
@@ -1009,28 +953,10 @@ export async function huntPeerFactoryBuyers(
       for (const r of relevantShips) {
         rows.push({
           ...r,
-          consignee: r.consignee || comp.name,
-          shipper: r.shipper || cleanPeer,
           importerId: comp.id,
           website: comp.website,
         });
       }
-    } else if (comp.sampleProduct && isCleaningRelevantCustomsCargo('', comp.sampleProduct)) {
-      const norm = normalizeCompanyName(comp.name);
-      if (norm) importerMetaByNorm.set(norm, { companyId: comp.id, website: comp.website });
-      rows.push({
-        consignee: comp.name,
-        shipper: cleanPeer,
-        shipperCountry: 'CN',
-        hsCode: '3402.90',
-        productDesc: comp.sampleProduct,
-        teu: 1,
-        weightKg: null,
-        arrivalDate: null,
-        sourceRef: `AISA_PEER_HUNT:${comp.id}`,
-        importerId: comp.id,
-        website: comp.website,
-      });
     } else {
       filteredNonCleaningCount++;
     }
@@ -1045,12 +971,12 @@ export async function huntPeerFactoryBuyers(
     });
     if (shipFallback.ok) {
       for (const r of shipFallback.rows) {
-        if (isNonCleaningCustomsNoiseCompany(r.consignee, cleanPeer)) {
+        if (!matchesPeer(r.shipper) || isNonCleaningCustomsNoiseCompany(r.consignee, cleanPeer)) {
           filteredNonCleaningCount++;
           continue;
         }
         if (detectGiantParent(r.consignee).isGiant) continue;
-        if (!isCleaningRelevantCustomsCargo(r.hsCode, r.productDesc)) {
+        if (!isCleaningRelevantCustomsCargo(r.hsCode, r.productDesc, r.consignee)) {
           filteredNonCleaningCount++;
           continue;
         }
@@ -1058,10 +984,7 @@ export async function huntPeerFactoryBuyers(
         if (norm && r.importerId && !importerMetaByNorm.has(norm)) {
           importerMetaByNorm.set(norm, { companyId: r.importerId, website: '' });
         }
-        rows.push({
-          ...r,
-          shipper: r.shipper || cleanPeer,
-        });
+        rows.push(r);
       }
     }
   }
@@ -1076,22 +999,22 @@ export async function huntPeerFactoryBuyers(
       buyers: [],
       errors: [
         filteredNonCleaningCount > 0
-          ? `查到的「${cleanPeer}」相关记录经校验均为非洗护/机械/食品/拼箱杂货（已自动剔除 ${filteredNonCleaningCount} 条噪音），请核对工厂准确英文名或拼写`
+          ? `查到的「${cleanPeer}」相关记录未通过买卖双方或洗护货物核验（已自动剔除 ${filteredNonCleaningCount} 条噪音），请核对工厂准确英文名或拼写`
           : `未在海关提单库中检索到发货方「${cleanPeer}」的洗护类海外买家记录，请尝试换用准确英文名`,
       ],
     };
   }
 
   const ingested = await ingestCustomsRows(pool, workspaceId, rows, {
-    sourceRef: `AISA_PEER_HUNT:${cleanPeer}`,
+    sourceRef: 'AISA_GLOBAL_TRADE_API',
     resolveDomains: true,
-    peerFilter: '',
   });
 
   // Step 3: Enrich purchasing/management/operations verified emails via AIsa `trade.companies.id.contacts`
   let contactsEnriched = 0;
   const buyers: PeerFactoryHuntBuyerSummary[] = [];
 
+  const peerShippers = [...new Set(rows.map(r => r.shipper))];
   if (ingested.affectedBrandIds.length > 0) {
     const brandRows = (
       await pool.query<{ id: string; canonical_name: string; normalized_name: string; normalized_domain: string | null; aliases: string[] }>(
@@ -1135,17 +1058,15 @@ export async function huntPeerFactoryBuyers(
         pool.query<{ cnt: string; latest_date: string | null; sample_product: string | null }>(
           `SELECT count(*)::text AS cnt,
                   max(arrival_date)::text AS latest_date,
-                  (SELECT product_desc FROM customs_shipments WHERE brand_id = $1 ORDER BY arrival_date DESC NULLS LAST LIMIT 1) AS sample_product
-           FROM customs_shipments WHERE brand_id = $1`,
-          [b.id],
+                  (array_agg(product_desc ORDER BY arrival_date DESC NULLS LAST))[1] AS sample_product
+           FROM reported_shipments WHERE brand_id = $1 AND shipper_raw = ANY($2::text[])`,
+          [b.id, peerShippers],
         ),
         pool.query<{ full_name: string; job_title: string; email: string; deliverability: string }>(
           `SELECT full_name, job_title, email, deliverability
-           FROM contacts
-           WHERE workspace_id = $1 AND brand_id = $2
-             AND COALESCE(rejected_by_user, FALSE) = FALSE
-             AND email <> ''
-           ORDER BY (deliverability = 'DELIVERABLE') DESC, confidence_score DESC
+           FROM eligible_contacts
+           WHERE workspace_id = $1 AND brand_id = $2 AND email <> ''
+           ORDER BY preferred_email DESC, (deliverability = 'DELIVERABLE') DESC, confidence_score DESC
            LIMIT 4`,
           [workspaceId, b.id],
         ),
@@ -1153,6 +1074,7 @@ export async function huntPeerFactoryBuyers(
       const refreshed = refreshedRes.rows[0];
       const shipAgg = shipAggRes.rows[0];
       const contacts = contactsRes.rows;
+      if (!Number(shipAgg?.cnt)) return;
 
       buyers.push({
         brandId: b.id,

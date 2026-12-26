@@ -1,35 +1,32 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import {
-  ChartBar,
-  CheckCircle,
-  Command,
-  Database,
-  Factory,
-  Keyboard,
-  Lightning,
-  Target,
-  WarningCircle,
-  X,
-} from '@phosphor-icons/react';
+import { lazy, startTransition, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { ChartBar } from '@phosphor-icons/react/ChartBar';
+import { CheckCircle } from '@phosphor-icons/react/CheckCircle';
+import { Command } from '@phosphor-icons/react/Command';
+import { Database } from '@phosphor-icons/react/Database';
+import { Factory } from '@phosphor-icons/react/Factory';
+import { Keyboard } from '@phosphor-icons/react/Keyboard';
+import { Lightning } from '@phosphor-icons/react/Lightning';
+import { Target } from '@phosphor-icons/react/Target';
+import { WarningCircle } from '@phosphor-icons/react/WarningCircle';
+import { X } from '@phosphor-icons/react/X';
 import { api, type OpportunityListItem, type SessionState } from './api';
 import { CommandPalette, type TabView } from './components/CommandPalette';
+import OpportunityDossier from './components/OpportunityDossier';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { invalidateCache } from './lib/cache';
+import { initialSession } from './lib/inbox';
 
 const loadAuthGate = () => import('./components/AuthGate');
-const loadOpportunityDossier = () => import('./components/OpportunityDossier');
 const loadSourceHub = () => import('./components/SourceHub');
 const loadFactoryTwin = () => import('./components/FactoryTwin');
 const loadPipelineAnalytics = () => import('./components/PipelineAnalytics');
 
 const AuthGate = lazy(loadAuthGate);
-const OpportunityDossier = lazy(loadOpportunityDossier);
 const SourceHub = lazy(loadSourceHub);
 const FactoryTwin = lazy(loadFactoryTwin);
 const PipelineAnalytics = lazy(loadPipelineAnalytics);
 
-const PRELOADERS: Record<TabView, () => Promise<unknown>> = {
-  battlecards: loadOpportunityDossier,
+const PRELOADERS: Partial<Record<TabView, () => Promise<unknown>>> = {
   sources: loadSourceHub,
   factory: loadFactoryTwin,
   pipeline: loadPipelineAnalytics,
@@ -168,7 +165,7 @@ export function App() {
   }, []);
 
   const setActiveTab = useCallback((tab: TabView) => {
-    setActiveTabState(tab);
+    startTransition(() => setActiveTabState(tab));
     if (window.location.hash !== `#${tab}`) {
       window.history.replaceState(null, '', `#${tab}`);
     }
@@ -193,8 +190,8 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    loadSession();
-  }, [loadSession]);
+    void initialSession.then(setSession);
+  }, []);
 
   // Global keyboard shortcuts (⌘K, ?, 1–4)
   useEffect(() => {
@@ -273,8 +270,12 @@ export function App() {
   async function handleLogout() {
     await api('/auth/logout', { method: 'POST' });
     invalidateCache();
+    setPaletteOpps([]);
+    setSelectedOppId(null);
     await loadSession();
   }
+
+  const jumpToSources = useCallback(() => setActiveTab('sources'), [setActiveTab]);
 
   const handleRefreshAll = useCallback(() => {
     invalidateCache();
@@ -324,8 +325,8 @@ export function App() {
                 type="button"
                 aria-current={active ? 'page' : undefined}
                 title={`${item.label} (快捷键 ${item.keyHint})`}
-                onMouseEnter={() => void PRELOADERS[item.id]()}
-                onFocus={() => void PRELOADERS[item.id]()}
+                onMouseEnter={() => void PRELOADERS[item.id]?.()}
+                onFocus={() => void PRELOADERS[item.id]?.()}
                 onClick={() => setActiveTab(item.id)}
                 className={`rnav${active ? ' active' : ''}`}
               >
@@ -410,7 +411,7 @@ export function App() {
                 onSelectOpp={setSelectedOppId}
                 refreshSignal={refreshSignal}
                 onToast={showToast}
-                onJumpSources={() => setActiveTab('sources')}
+                onJumpSources={jumpToSources}
                 onItemsLoaded={setPaletteOpps}
               />
             )}

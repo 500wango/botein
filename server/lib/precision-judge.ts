@@ -23,7 +23,7 @@ export interface LinkedinCandidateInput {
 export interface LinkedinCandidateVerdict {
   id: string;
   belongsToBrand: boolean;
-  isCurrentEmployee: boolean;
+  isCurrentEmployee: boolean | null;
   role: SeniorityRole;
   confidence: number;
   reason: string;
@@ -236,8 +236,8 @@ export async function adjudicateLinkedinCandidatesBatch(
     const role: SeniorityRole = VALID_ROLES.has(rawRole) ? rawRole : 'OTHER_IRRELEVANT';
     out.set(id, {
       id,
-      belongsToBrand: Boolean(raw.belongsToBrand),
-      isCurrentEmployee: raw.isCurrentEmployee !== false,
+      belongsToBrand: raw.belongsToBrand === true,
+      isCurrentEmployee: typeof raw.isCurrentEmployee === 'boolean' ? raw.isCurrentEmployee : null,
       role,
       confidence: Math.max(0, Math.min(100, Math.round(Number(raw.confidence) || 0))),
       reason: String(raw.reason || '').slice(0, 140),

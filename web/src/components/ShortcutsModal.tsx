@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
-import { Keyboard, X } from '@phosphor-icons/react';
+import { Keyboard } from '@phosphor-icons/react/Keyboard';
+import { X } from '@phosphor-icons/react/X';
 
 interface ShortcutsModalProps {
   open: boolean;

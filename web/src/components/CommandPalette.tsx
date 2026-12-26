@@ -1,14 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ArrowClockwise,
-  ChartBar,
-  Database,
-  Factory,
-  Keyboard,
-  Lightning,
-  MagnifyingGlass,
-  Target,
-} from '@phosphor-icons/react';
+import { ArrowClockwise } from '@phosphor-icons/react/ArrowClockwise';
+import { ChartBar } from '@phosphor-icons/react/ChartBar';
+import { Database } from '@phosphor-icons/react/Database';
+import { Factory } from '@phosphor-icons/react/Factory';
+import { Keyboard } from '@phosphor-icons/react/Keyboard';
+import { Lightning } from '@phosphor-icons/react/Lightning';
+import { MagnifyingGlass } from '@phosphor-icons/react/MagnifyingGlass';
+import { Target } from '@phosphor-icons/react/Target';
 import type { OpportunityListItem } from '../api';
 
 export type TabView = 'battlecards' | 'sources' | 'factory' | 'pipeline';
@@ -58,6 +56,7 @@ export function CommandPalette({
   }, [open]);
 
   const items = useMemo<CommandItem[]>(() => {
+    if (!open) return [];
     const base: CommandItem[] = [
       {
         id: 'nav-battlecards',
@@ -150,7 +149,7 @@ export function CommandPalette({
         (item.sub && item.sub.toLowerCase().includes(q)) ||
         item.keywords.toLowerCase().includes(q),
     );
-  }, [opportunities, query, onSwitchTab, onSelectOpp, onFocusDeepDive, onRefreshAll, onOpenShortcuts]);
+  }, [open, opportunities, query, onSwitchTab, onSelectOpp, onFocusDeepDive, onRefreshAll, onOpenShortcuts]);
 
   useEffect(() => {
     setActiveIndex(0);

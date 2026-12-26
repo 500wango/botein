@@ -714,13 +714,13 @@ export async function runGlobalCountryPodRankings(
           .join(' + ');
 
         await upsertSignal(pool, workspaceId, brandId, {
-          signalType: 'LOCAL_MARKET_TOP_50',
+          signalType: cand.rawRank <= 50 ? 'LOCAL_MARKET_TOP_50' : 'LOCAL_MARKET_PRESENCE',
           snapshot: true,
-          trustTier: 'STRUCTURED_FACT',
+          trustTier: 'AGGREGATED_SIGNAL',
           severityScore: originStatus === 'VERIFIED_LOCAL' ? 24 : 21,
           sampleSize: cand.skuCount,
-          headline: `${market.flag} ${market.nameZh}洗衣凝珠榜 #${cand.rawRank}（本土新锐第 ${cand.challengerRank} · ${originTagZh}）`,
-          summary: `在 ${channelText} 洗衣凝珠类目 Top-100 聚榜中命中 ${cand.skuCount} 个在售凝珠 SKU（最佳货架位 #${cand.bestShelfRank}${cand.totalReviews ? `，累计 ${cand.totalReviews.toLocaleString()} 条评价` : ''}），已剥离跨国日化巨头与超大零售集团，契合源头工厂 OEM/ODM 切入。`,
+          headline: `${market.flag} ${market.nameZh}洗衣凝珠样本综合排名 #${cand.rawRank}（非巨头第 ${cand.challengerRank} · ${originTagZh}）`,
+          summary: `在 ${channelText} 洗衣凝珠样本中命中 ${cand.skuCount} 个在售凝珠 SKU（最佳货架位 #${cand.bestShelfRank}${cand.totalReviews ? `，累计 ${cand.totalReviews.toLocaleString()} 条评价` : ''}），综合排名不代表实际销量或采购意向。`,
           verbatimQuotes: [
             {
               quote: `[${market.code} #${cand.rawRank} / 本土 #${cand.challengerRank}] ${cand.topTitle}`,

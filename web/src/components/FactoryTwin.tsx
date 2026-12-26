@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowsClockwise, EnvelopeSimple, Key, Plus, ShieldCheck, Trash, UsersThree } from '@phosphor-icons/react';
+import { ArrowsClockwise } from '@phosphor-icons/react/ArrowsClockwise';
+import { EnvelopeSimple } from '@phosphor-icons/react/EnvelopeSimple';
+import { Key } from '@phosphor-icons/react/Key';
+import { Plus } from '@phosphor-icons/react/Plus';
+import { ShieldCheck } from '@phosphor-icons/react/ShieldCheck';
+import { Trash } from '@phosphor-icons/react/Trash';
+import { UsersThree } from '@phosphor-icons/react/UsersThree';
 import { api, CATEGORY_ZH, COUNTRY_META, type SessionState, type SolutionCard } from '../api';
 import { fetchCached, getCached, invalidateCache } from '../lib/cache';
 

@@ -5,6 +5,7 @@ import {
   detectGiantOwnershipDisclosure,
   detectGiantParent,
   detectSelfManufacturer,
+  extractSourcingRequest,
   inferCountryFromCcTld,
   isNonBrandDirectoryHost,
   normalizeCompanyName,
@@ -27,6 +28,7 @@ export interface WebsiteVerificationVerdict {
   reason: string;
   html?: string;
   text?: string;
+  pageUrl?: string;
 }
 
 export interface BrandWebsiteAndFactoryAuditResult {
@@ -36,11 +38,12 @@ export interface BrandWebsiteAndFactoryAuditResult {
   websiteVerified: boolean;
   websiteReason: string;
   websiteChanged: boolean;
-  factoryStatus: 'CLEAR_NO_OWN_FACTORY' | 'SELF_MANUFACTURER' | 'EXCLUDED_GIANT';
+  factoryStatus: 'UNKNOWN' | 'SELF_MANUFACTURER' | 'EXCLUDED_GIANT';
   factoryAuditMethod: 'RULE_MATCH' | 'WEBSITE_HOMEPAGE' | 'WEBSITE_SUBPAGES' | 'SEARCH_CHECK';
   factoryEvidence: string;
   giantParent: string;
   checkedSubpages: string[];
+  sourcingRequest?: ReturnType<typeof extractSourcingRequest>;
 }
 
 const KNOWN_CORPORATE_DOMAINS: Record<string, string> = {
@@ -360,7 +363,7 @@ export async function verifyCandidateWebsite(
   });
 
   const storedVerdict: WebsiteVerificationVerdict = verdict.verified
-    ? { ...verdict, html: html.slice(0, 80_000), text: text.slice(0, 24_000) }
+    ? { ...verdict, pageUrl: finalUrl, html: html.slice(0, 80_000), text: text.slice(0, 24_000) }
     : verdict;
 
   verifyCache.set(cacheKey, storedVerdict, VERIFY_CACHE_TTL_MS);
@@ -835,6 +838,7 @@ export async function auditBrandWebsiteAndFactory(input: {
   let linkedinUrl = '';
   let websiteVerified = false;
   let websiteReason = 'NOT_FOUND';
+  let homepageUrl = '';
   let homepageHtml = '';
   let homepageText = '';
 
@@ -848,6 +852,7 @@ export async function auditBrandWebsiteAndFactory(input: {
       website = verdict.finalUrl || `https://${verdict.finalDomain}`;
       websiteVerified = true;
       websiteReason = verdict.reason;
+      homepageUrl = verdict.pageUrl || '';
       homepageHtml = verdict.html || '';
       homepageText = verdict.text || '';
     } else if (
@@ -891,6 +896,7 @@ export async function auditBrandWebsiteAndFactory(input: {
         expectedCountryCode: countryCode,
         allowDistributorContext,
       });
+      homepageUrl = v2.pageUrl || '';
       homepageHtml = v2.html || '';
       homepageText = v2.text || '';
     }
@@ -938,6 +944,7 @@ export async function auditBrandWebsiteAndFactory(input: {
       try {
         const res = await safePublicFetch(`https://${domain}`, { timeoutMs: 6500 });
         if (res.status >= 200 && res.status < 400) {
+          homepageUrl = res.finalUrl;
           homepageHtml = res.body;
           homepageText = htmlToText(res.body).slice(0, 30_000);
         }
@@ -1005,11 +1012,14 @@ export async function auditBrandWebsiteAndFactory(input: {
       }),
     );
 
+    let sourcingRequest = extractSourcingRequest(homepageText, homepageUrl, domain);
     let subpageText = '';
     for (const r of results) {
       if (r.status !== 'fulfilled' || r.value.res.status !== 200) continue;
       checkedSubpages.push(r.value.subPath);
-      subpageText += ' ' + htmlToText(r.value.res.body).slice(0, 35_000);
+      const text = htmlToText(r.value.res.body).slice(0, 35_000);
+      sourcingRequest ??= extractSourcingRequest(text, r.value.res.finalUrl, domain);
+      subpageText += ' ' + text;
     }
 
     if (subpageText.trim()) {
@@ -1052,7 +1062,8 @@ export async function auditBrandWebsiteAndFactory(input: {
         websiteVerified,
         websiteReason,
         websiteChanged,
-        factoryStatus: 'CLEAR_NO_OWN_FACTORY',
+        sourcingRequest,
+        factoryStatus: 'UNKNOWN',
         factoryAuditMethod: 'WEBSITE_SUBPAGES',
         factoryEvidence: `已核验官网首页及 ${checkedSubpages.length} 个关于/FAQ子页，未检出自有工厂或巨头归属`,
         giantParent: '',
@@ -1068,7 +1079,8 @@ export async function auditBrandWebsiteAndFactory(input: {
         websiteVerified,
         websiteReason,
         websiteChanged,
-        factoryStatus: 'CLEAR_NO_OWN_FACTORY',
+        sourcingRequest,
+        factoryStatus: 'UNKNOWN',
         factoryAuditMethod: 'WEBSITE_HOMEPAGE',
         factoryEvidence: '已核验官网首页内容，未检出自有工厂或巨头归属',
         giantParent: '',
@@ -1146,11 +1158,11 @@ export async function auditBrandWebsiteAndFactory(input: {
     websiteVerified,
     websiteReason,
     websiteChanged,
-    factoryStatus: 'CLEAR_NO_OWN_FACTORY',
+    factoryStatus: 'UNKNOWN',
     factoryAuditMethod: websiteVerified ? 'WEBSITE_HOMEPAGE' : 'SEARCH_CHECK',
     factoryEvidence: websiteVerified
       ? '已核验官网内容，未检出自有工厂或巨头归属'
-      : '已完成品牌规则与公开检索核验，未检出自有工厂（官网未核验，已留空）',
+      : '官网未核验，生产模式未知',
     giantParent: '',
     checkedSubpages,
   };

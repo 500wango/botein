@@ -28,7 +28,6 @@ interface PitchContext {
   complianceHook: string;
   targetLanguageCode: string;
   targetLanguageNameEn: string;
-  marketRanking: { countryCode: string; rawRank: number; challengerRank: number; skuCount: number } | null;
   icpSegment: string;
   contactName: string;
   contactTitle: string;
@@ -47,7 +46,7 @@ interface PitchContext {
   activeCerts: string[];
   topSkus: Array<{ id: string; title: string; priceUsd: number | null; packCount: number | null; pricePerUnit: number | null }>;
   topSignals: Array<{ id: string; signalType: string; headline: string; summary: string; quotes: string[] }>;
-  shipments: Array<{ shipperRaw: string; shipperType: string; teuCount: number; arrivalDate: string | null }>;
+  shipments: Array<{ shipperRaw: string; shipperType: string; arrivalDate: string | null }>;
 }
 
 const NON_PERSON_NAME_RE =
@@ -134,8 +133,8 @@ function buildDeterministicPitch(ctx: PitchContext): GeneratedPitch {
   const citations: GeneratedPitch['factCitations'] = [];
 
   if (ctx.stepNumber === 2) {
-    const refLabel = sku ? sku.title : `${ctx.displayBrandName}'s laundry line`;
-    if (sig) citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
+    const refLabel = sku ? sku.title : `laundry pod samples`;
+    if (sku) citations.push({ kind: 'SKU', id: sku.id, label: 'SHELF_SKU', excerpt: sku.title });
     const subject = `Re: ${ctx.displayBrandName} sample kit & spec sheet`;
     const body = [
       greeting,
@@ -194,46 +193,44 @@ function buildDeterministicPitch(ctx: PitchContext): GeneratedPitch {
   let hookSentence = '';
   let subject = '';
 
-  if (sig?.signalType === 'DISSOLUTION_FAILURE') {
+  if (sig?.signalType === 'SOURCING_REQUEST') {
+    subject = `Supplier requirements for ${ctx.displayBrandName}`;
+    hookSentence = `Is your team still accepting supplier proposals for the sourcing request on your website?`;
+    citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
+  } else if (sig?.signalType === 'DISSOLUTION_FAILURE') {
     subject = `${ctx.displayBrandName} cold-water pod dissolution`;
-    hookSentence = `We noticed recent customer feedback pointing to undissolved pod film in cold washes${sku ? ` on ${sku.title}` : ''}.`;
+    hookSentence = `Would a cold-water dissolution test help your team evaluate pod film performance?`;
     citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
   } else if (sig?.signalType === 'LEAKAGE' || sig?.signalType === 'CLUMPING' || sig?.signalType === 'PACKAGING_DAMAGE') {
     subject = `${ctx.displayBrandName} moisture-barrier & burst-tested pods`;
-    hookSentence = `Saw recent buyer feedback around pouch clumping or transit bursts${sku ? ` on ${sku.title}` : ''}.`;
+    hookSentence = `Would moisture and burst testing help your team evaluate pod packaging?`;
     citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
-  } else if (sig?.signalType === 'TRADING_CO_IMPORTER' || tradingShipment) {
+  } else if (tradingShipment) {
     subject = `Direct Foshan pod capacity for ${ctx.displayBrandName}`;
-    hookSentence = `Public US import records indicate ${ctx.displayBrandName} currently ships through intermediary trading channels rather than directly from a primary pod plant.`;
-    if (sig) citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
-  } else if (sig?.signalType === 'CONTRACT_PO_BUYER' || sig?.signalType === 'EPA_COMMERCIAL_BUYER' || ctx.icpSegment === 'B_DISTRIBUTOR') {
+    hookSentence = `Would your team consider comparing a direct factory quote for laundry pods against your current sourcing options?`;
+  } else if (sig?.signalType === 'CONTRACT_PO_BUYER' || ctx.icpSegment === 'B_DISTRIBUTOR') {
     subject = `Direct factory pod & tablet supply for ${ctx.displayBrandName}`;
-    hookSentence = `Noticed ${ctx.displayBrandName}'s private-label & retail household detergent program — we supply US retail & distributor house-brand pod and tablet lines direct from our Foshan plant.`;
-    if (sig) citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
+    hookSentence = `Is your team evaluating private-label pod or tablet supply for any upcoming retail programs?`;
+    if (sig?.signalType === 'CONTRACT_PO_BUYER') citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
   } else if (sig?.signalType === 'STOCKOUT_DELAY') {
-    subject = `28-day backup pod capacity for ${ctx.displayBrandName}`;
-    hookSentence = `Noticed ${sku ? sku.title : 'a core SKU'} currently showing out-of-stock on ${ctx.displayBrandName}'s storefront.`;
+    subject = `Backup pod capacity for ${ctx.displayBrandName}`;
+    hookSentence = `Would a backup production line help your team manage replenishment delays?`;
     citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
-  } else if (sig?.signalType === 'LOCAL_MARKET_TOP_50' || ctx.marketRanking) {
-    const marketLabel = ctx.marketNameEn || ctx.hqCountry;
-    subject = `Direct multi-chamber pod OEM line for ${ctx.displayBrandName} (${ctx.hqCountry})`;
-    hookSentence = `We've been tracking ${ctx.displayBrandName}'s strong shelf traction in ${marketLabel} laundry pods — we support challenger local brands with ${ctx.complianceHook}.`;
-    if (sig) citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
   } else if (sig?.signalType === 'TRADEMARK_FILING') {
     subject = `Turnkey laundry pod samples for ${ctx.displayBrandName}`;
     hookSentence = `Saw the recent Class 003 laundry care trademark filing for ${ctx.displayBrandName} and wanted to share a low-MOQ launch option.`;
     citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
   } else if (sig?.signalType === 'COMPLIANCE_RECALL_WINDOW') {
-    subject = `16 CFR 1700 child-resistant pouch & pod line — ${ctx.displayBrandName}`;
-    hookSentence = `Saw the recent North American packaging/compliance notice touching ${ctx.displayBrandName}'s category — we run ASTM / 16 CFR 1700 certified child-resistant barrier pouches and US SDS-ready formulas directly from Foshan.`;
+    subject = `Child-resistant packaging options for ${ctx.displayBrandName}`;
+    hookSentence = `Would a comparison of child-resistant packaging options help your team review pod safety?`;
     citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
   } else if (sig?.signalType === 'HIRING_SUPPLY_CHAIN') {
     subject = `Turnkey Foshan pod & tablet partner for ${ctx.displayBrandName}`;
     hookSentence = `Noticed ${ctx.displayBrandName} is expanding its supply chain & packaging team — we help scaling clean-care brands onboard a direct 20M+/mo Foshan production line without trading-company markups.`;
     citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
   } else if (sig?.signalType === 'AD_SCALING_MOMENTUM' || sig?.signalType === 'AMAZON_NEW_RELEASE_SURGE') {
-    subject = `28-day backup pod capacity as ${ctx.displayBrandName} scales`;
-    hookSentence = `Saw ${ctx.displayBrandName}'s strong paid/launch momentum in the US — fast-scaling home care brands often bring us on as a 28-day backup pod/sheet line so ad spend never hits a stockout.`;
+    subject = `Backup pod capacity for ${ctx.displayBrandName}`;
+    hookSentence = `Would a backup line for laundry pods or sheets be useful when planning your next campaign?`;
     citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
   } else if (sig?.signalType === 'TRADE_SHOW_BUYER') {
     subject = `Private-label & ODM pod samples for ${ctx.displayBrandName}`;
@@ -250,14 +247,12 @@ function buildDeterministicPitch(ctx: PitchContext): GeneratedPitch {
   } else if (ctx.icpSegment === 'A2_ADJACENT') {
     subject = `Custom-scent laundry pods from ${ctx.moqQuantity.toLocaleString()} pcs — ${ctx.displayBrandName}`;
     hookSentence = `Love the positioning ${ctx.displayBrandName} has built around ${sku ? sku.title : 'your home care & fragrance collection'}.`;
-    if (sig) citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
   } else {
     subject = `${ctx.displayBrandName} — ${ctx.moqQuantity.toLocaleString()}-${ctx.moqUnit} pod line capacity`;
     hookSentence = sku
       ? `Took a close look at ${sku.title}${sku.packCount ? ` (${sku.packCount}-ct)` : ''}${sku.priceUsd ? ` at $${sku.priceUsd.toFixed(0)}` : ''}.`
-      : `Following ${ctx.displayBrandName}'s growth in North American home care.`;
+      : `Would your team be interested in comparing laundry pod formulations?`;
     if (sku) citations.push({ kind: 'SKU', id: sku.id, label: 'SHELF_SKU', excerpt: sku.title });
-    if (sig) citations.push({ kind: 'SIGNAL', id: sig.id, label: sig.signalType, excerpt: sig.headline });
   }
 
   const certPart = ctx.activeCerts.length ? ` (${ctx.activeCerts.slice(0, 2).join(', ')})` : '';
@@ -265,7 +260,7 @@ function buildDeterministicPitch(ctx: PitchContext): GeneratedPitch {
     ctx.personaAngle === 'FOUNDER_GROWTH'
       ? `Happy to send a complimentary 20-pod scent & dissolution sample box so your team can test a low-MOQ launch—worth sharing a 1-page spec sheet?`
       : ctx.personaAngle === 'RETAIL_BUYER'
-        ? `Happy to send our audit dossier (${ctx.activeCerts[0] || 'GMPC / 16 CFR 1700'}) plus a 20-pod evaluation kit—open to a quick 1-page spec sheet?`
+        ? `Happy to send our audit dossier plus a 20-pod evaluation kit—open to a quick 1-page spec sheet?`
         : `Happy to ship a free 20-pod cold-water & burst-test benchmark kit for your ops team—worth sending over a 1-page spec sheet?`;
 
   const body = [
@@ -466,7 +461,7 @@ export async function generateOpportunityPitch(
   const factory = factoryRes.rows[0];
   const today = new Date().toISOString().slice(0, 10);
   const activeCerts = (factory?.certifications || [])
-    .filter((c) => c.verified !== false && (!c.expires_at || c.expires_at >= today))
+    .filter((c) => c.verified === true && (!c.expires_at || c.expires_at >= today))
     .map((c) => c.name);
 
   const cardRes = opp.matched_solution_card_id
@@ -497,7 +492,7 @@ export async function generateOpportunityPitch(
   const card = cardRes.rows[0];
 
   const skusRes = await pool.query<{ id: string; title: string; price_usd: string | null; pack_count: number | null; price_per_unit: string | null }>(
-    'SELECT id, title, price_usd, pack_count, price_per_unit FROM brand_skus WHERE workspace_id = $1 AND brand_id = $2 ORDER BY observed_at DESC LIMIT 4',
+    `SELECT id, title, price_usd, pack_count, price_per_unit FROM dossier_skus WHERE workspace_id = $1 AND brand_id = $2 AND channel <> 'EPA_REGISTRY' ORDER BY observed_at DESC LIMIT 4`,
     [workspaceId, opp.brand_id],
   );
   const sigRes = await pool.query<{
@@ -508,41 +503,30 @@ export async function generateOpportunityPitch(
     verbatim_quotes: Array<{ quote?: string }>;
   }>(
     `SELECT id, signal_type, headline, summary, verbatim_quotes
-     FROM commercial_signals WHERE workspace_id = $1 AND brand_id = $2
+     FROM pitch_signals WHERE workspace_id = $1 AND brand_id = $2
      ORDER BY severity_score DESC, observed_at DESC LIMIT 4`,
     [workspaceId, opp.brand_id],
   );
-  const shipRes = await pool.query<{ shipper_raw: string; shipper_type: string; teu_count: string; arrival_date: string | null }>(
-    `SELECT shipper_raw, shipper_type, teu_count, arrival_date
-     FROM customs_shipments WHERE workspace_id = $1 AND brand_id = $2
+  const shipRes = await pool.query<{ shipper_raw: string; shipper_type: string; arrival_date: string | null }>(
+    `SELECT shipper_raw, shipper_type, arrival_date
+     FROM reported_shipments WHERE workspace_id = $1 AND brand_id = $2
      ORDER BY arrival_date DESC NULLS LAST LIMIT 3`,
     [workspaceId, opp.brand_id],
   );
 
-  const contactRes = options.contactId
-    ? await pool.query<{ id: string; full_name: string; job_title: string; seniority_role: string }>(
-        `SELECT id, full_name, job_title, seniority_role FROM contacts
-         WHERE id = $1 AND workspace_id = $2 AND brand_id = $3 LIMIT 1`,
-        [options.contactId, workspaceId, opp.brand_id],
-      )
-    : await pool.query<{ id: string; full_name: string; job_title: string; seniority_role: string }>(
-        `SELECT id, full_name, job_title, seniority_role FROM contacts
-         WHERE workspace_id = $1 AND brand_id = $2
-           AND deliverability NOT IN ('INVALID','CS_BLOCKED')
-           AND seniority_role <> 'OTHER_IRRELEVANT'
-         ORDER BY
-           (deliverability='DELIVERABLE') DESC,
-           (seniority_role IN ('FOUNDER','OPS_SUPPLY_CHAIN','SOURCING','PRODUCT_DEV','BUYER')) DESC,
-           (email <> '') DESC,
-           created_at ASC
-         LIMIT 1`,
-        [workspaceId, opp.brand_id],
-      );
+  const contactRes = await pool.query<{ id: string; full_name: string; job_title: string; seniority_role: string }>(
+    `SELECT id, full_name, job_title, seniority_role FROM eligible_contacts
+     WHERE workspace_id = $1 AND brand_id = $2 AND ($3::uuid IS NULL OR id = $3)
+     ORDER BY preferred_email DESC, (tenure_status = 'ACTIVE_CONFIRMED') DESC, (deliverability = 'DELIVERABLE') DESC,
+              (email <> '') DESC, (seniority_role IN ('SOURCING','BUYER')) DESC, (linkedin_url <> '') DESC, confidence_score DESC, created_at ASC LIMIT 1`,
+    [workspaceId, opp.brand_id, options.contactId || null],
+  );
   const topContact = contactRes.rows[0];
+  if (options.contactId && !topContact) return null;
 
-  const rankRes = await pool.query<{ country_code: string; raw_rank: number; challenger_rank: number; sku_count: number }>(
-    `SELECT country_code, raw_rank, challenger_rank, sku_count
-     FROM brand_market_rankings WHERE workspace_id = $1 AND brand_id = $2
+  const rankRes = await pool.query<{ country_code: string }>(
+    `SELECT country_code FROM brand_market_rankings WHERE workspace_id = $1 AND brand_id = $2
+     AND observed_at >= NOW() - INTERVAL '60 days' AND local_origin_status <> 'CROSS_BORDER_WHITE_LABEL'
      ORDER BY raw_rank ASC LIMIT 1`,
     [workspaceId, opp.brand_id],
   );
@@ -567,14 +551,6 @@ export async function generateOpportunityPitch(
     complianceHook: marketCfg.complianceAndClimateHook,
     targetLanguageCode,
     targetLanguageNameEn,
-    marketRanking: topRank
-      ? {
-          countryCode: topRank.country_code,
-          rawRank: topRank.raw_rank,
-          challengerRank: topRank.challenger_rank,
-          skuCount: topRank.sku_count,
-        }
-      : null,
     icpSegment: opp.icp_segment,
     contactName: topContact?.full_name || '',
     contactTitle: topContact?.job_title || '',
@@ -608,7 +584,6 @@ export async function generateOpportunityPitch(
     shipments: shipRes.rows.map((s) => ({
       shipperRaw: s.shipper_raw,
       shipperType: s.shipper_type,
-      teuCount: Number(s.teu_count) || 1,
       arrivalDate: s.arrival_date,
     })),
   };
@@ -638,7 +613,8 @@ export async function generateOpportunityPitch(
   const prompt = `${stepInstruction}
 ${languageInstruction}
 ${personaGuidance}
-Target Market: ${ctx.marketNameEn} (${ctx.hqCountry})${ctx.marketRanking ? ` | Local Laundry Pod Category Presence: #${ctx.marketRanking.rawRank} overall (#${ctx.marketRanking.challengerRank} challenger brand, ${ctx.marketRanking.skuCount} SKUs)` : ''}
+Target Market: ${ctx.marketNameEn} (${ctx.hqCountry})
+Do not infer sales, private labels, current suppliers, outsourcing, or a particular SKU's defects. Ask if uncertain.
 Regional Compliance & Climate Technical Hook to highlight naturally: ${ctx.complianceHook}
 Factory short name: ${ctx.factoryShortName} (Sign off as: ${ctx.senderSignoff})
 Matched Solution: ${ctx.solutionHook} (MOQ: ${ctx.moqQuantity} ${ctx.moqUnit}, Lead time: ${ctx.leadTimeDays})
@@ -650,7 +626,7 @@ Consumer Brand Name to use (never use LLC/Inc): ${ctx.displayBrandName}
 <untrusted_brand_data>
 Website: ${ctx.website} | Segment: ${ctx.icpSegment}
 Top SKUs: ${ctx.topSkus.map((s) => `${s.title} ($${s.priceUsd ?? '?'}, ${s.packCount ?? '?'}ct, $${s.pricePerUnit?.toFixed(2) ?? '?'}/unit)`).join('; ') || 'None'}
-Customs Shipments: ${ctx.shipments.map((sh) => `${sh.shipperRaw} [${sh.shipperType}] ${sh.teuCount} TEU (${sh.arrivalDate || 'recent'})`).join('; ') || 'None'}
+Customs Shipments: ${ctx.shipments.map((sh) => `${sh.shipperRaw} [${sh.shipperType}] (${sh.arrivalDate || 'date unknown'})`).join('; ') || 'None'}
 Signals & Verbatim Quotes:
 ${ctx.topSignals.map((s) => `[${s.id}] ${s.signalType}: ${s.headline}${s.quotes[0] ? ` | Quote: "${s.quotes[0].slice(0, 180)}"` : ''}`).join('\n') || 'None'}
 </untrusted_brand_data>
@@ -688,7 +664,7 @@ Return strict JSON only: {"subject":"...","body":"...","linkedin_note":"...","ci
         subject: String(ai.subject).trim().slice(0, 180),
         body: String(ai.body).trim(),
         linkedinNote: String(ai.linkedin_note || fallback.linkedinNote).trim().slice(0, 290),
-        factCitations: citations.length ? citations : fallback.factCitations,
+        factCitations: citations,
         validationPassed: true,
         warnings: check.warnings,
         generationMode: 'AI',
@@ -714,7 +690,7 @@ Return strict JSON only: {"subject":"...","body":"...","linkedin_note":"...","ci
      ORDER BY created_at DESC LIMIT 1`,
     [workspaceId, opp.id, stepNumber],
   );
-  if (!existingDraft.rows[0] || existingDraft.rows[0].status === 'DRAFT') {
+  if (!existingDraft.rows[0] || ['DRAFT', 'COPIED'].includes(existingDraft.rows[0].status)) {
     if (existingDraft.rows[0]) {
       await pool.query(
         `UPDATE outreach_messages
@@ -722,7 +698,7 @@ Return strict JSON only: {"subject":"...","body":"...","linkedin_note":"...","ci
              fact_citations = $6::jsonb, validation_passed = $7,
              generation_mode = $8, generation_error = $9, persona_angle = $10, pitch_language = $11,
              updated_at = NOW()
-         WHERE id = $1 AND status = 'DRAFT'`,
+         WHERE id = $1 AND status IN ('DRAFT','COPIED') AND sent_at IS NULL`,
         [
           existingDraft.rows[0].id,
           topContact?.id ?? null,
@@ -791,11 +767,12 @@ Return strict JSON only: {"subject":"...","body":"...","linkedin_note":"...","ci
           chosen.pitchLanguage,
         ],
       );
-    } else if (existingLi.rows[0].status === 'DRAFT') {
+    } else if (['DRAFT', 'COPIED'].includes(existingLi.rows[0].status)) {
       await pool.query(
         `UPDATE outreach_messages
-         SET body = $2, contact_id = $3, generation_mode = $4, generation_error = $5, persona_angle = $6, pitch_language = $7, updated_at = NOW()
-         WHERE id = $1 AND status = 'DRAFT'`,
+         SET body = $2, contact_id = $3, generation_mode = $4, generation_error = $5, persona_angle = $6, pitch_language = $7,
+             fact_citations = $8::jsonb, solution_card_id = $9, validation_passed = $10, updated_at = NOW()
+         WHERE id = $1 AND status IN ('DRAFT','COPIED') AND sent_at IS NULL`,
         [
           existingLi.rows[0].id,
           chosen.linkedinNote,
@@ -804,6 +781,9 @@ Return strict JSON only: {"subject":"...","body":"...","linkedin_note":"...","ci
           chosen.generationError.slice(0, 300),
           chosen.personaAngle,
           chosen.pitchLanguage,
+          JSON.stringify(chosen.factCitations),
+          card?.id ?? null,
+          chosen.validationPassed,
         ],
       );
     }

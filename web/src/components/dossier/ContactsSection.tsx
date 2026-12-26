@@ -1,15 +1,13 @@
 import { memo, useState } from 'react';
-import {
-  ArrowSquareOut,
-  Check,
-  Copy,
-  LinkedinLogo,
-  MapPin,
-  Phone,
-  Plus,
-  ShieldCheck,
-  X,
-} from '@phosphor-icons/react';
+import { ArrowSquareOut } from '@phosphor-icons/react/ArrowSquareOut';
+import { Check } from '@phosphor-icons/react/Check';
+import { Copy } from '@phosphor-icons/react/Copy';
+import { LinkedinLogo } from '@phosphor-icons/react/LinkedinLogo';
+import { MapPin } from '@phosphor-icons/react/MapPin';
+import { Phone } from '@phosphor-icons/react/Phone';
+import { Plus } from '@phosphor-icons/react/Plus';
+import { ShieldCheck } from '@phosphor-icons/react/ShieldCheck';
+import { X } from '@phosphor-icons/react/X';
 import type { BattlecardDetail } from '../../api';
 
 interface ContactsSectionProps {
@@ -223,19 +221,18 @@ export const ContactsSection = memo(function ContactsSection({
         <div className="contact-list">
           {contacts.map((c) => {
             const isIrrelevant = c.seniority_role === 'OTHER_IRRELEVANT';
-            const blocked = c.deliverability === 'CS_BLOCKED' || c.deliverability === 'INVALID';
+            const blocked = !c.eligible;
             const selected = c.id === selectedContactId;
             const providerTag = formatProviderTag(c.source_provider);
             const checks = brand.metadata?.contact_tenure_checks as
               | Record<string, { status?: string; evidence?: string }>
               | undefined;
             const chk = checks?.[c.id];
-            const effTenure = c.tenure_status && c.tenure_status !== 'UNCONFIRMED' ? c.tenure_status : chk?.status;
             const isEmailCopied = copiedId === `email-${c.id}`;
             return (
               <label
                 key={c.id}
-                className={`contact-item${blocked || isIrrelevant ? ' is-blocked' : ''}${selected ? ' is-selected' : ''}`}
+                className={`contact-item${blocked ? ' is-blocked' : ''}${selected ? ' is-selected' : ''}`}
               >
                 <input
                   type="radio"
@@ -251,7 +248,7 @@ export const ContactsSection = memo(function ContactsSection({
                     <span className="contact-name">{c.full_name}</span>
                     {c.job_title && <span className="contact-title">{c.job_title}</span>}
                     {isIrrelevant && <span className="tag tag-ochre">非采购职能</span>}
-                    {effTenure === 'ACTIVE_CONFIRMED' && (
+                    {c.tenure_status === 'ACTIVE_CONFIRMED' && (
                       <span
                         title={chk?.evidence || c.verification_notes || '公开履历核验在职'}
                         className="tag tag-pine"
@@ -259,7 +256,7 @@ export const ContactsSection = memo(function ContactsSection({
                         在职已核验
                       </span>
                     )}
-                    {effTenure === 'LIKELY_DEPARTED' && (
+                    {c.tenure_status === 'LIKELY_DEPARTED' && (
                       <span
                         title={chk?.evidence || c.verification_notes || '公开履历疑似已离职'}
                         className="tag tag-ochre"
@@ -280,12 +277,12 @@ export const ContactsSection = memo(function ContactsSection({
                     <span className="contact-email">
                       {c.email ||
                         (c.source_provider.includes('SEC_EDGAR')
-                          ? 'SEC 官方备案高管（可作为寄样收件人）'
+                          ? 'SEC 备案高管（任职需核实）'
                           : c.linkedin_url
                             ? '仅 LinkedIn 通道'
                             : '待补全邮箱')}
                     </span>
-                    {c.email && (
+                    {c.email && !blocked && (
                       <button
                         type="button"
                         className="copy-mini-btn"
@@ -306,7 +303,7 @@ export const ContactsSection = memo(function ContactsSection({
                       </button>
                     )}
                   </span>
-                  {!c.email && !isIrrelevant && brand.normalized_domain && (() => {
+                  {!c.email && !blocked && brand.normalized_domain && (() => {
                     const learnedPat =
                       typeof brand.metadata?.learned_email_pattern === 'string'
                         ? brand.metadata.learned_email_pattern

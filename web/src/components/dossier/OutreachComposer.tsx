@@ -1,15 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ArrowClockwise,
-  Check,
-  CheckCircle,
-  Copy,
-  EnvelopeSimple,
-  Factory,
-  LinkedinLogo,
-  PaperPlaneTilt,
-  Prohibit,
-} from '@phosphor-icons/react';
+import { ArrowClockwise } from '@phosphor-icons/react/ArrowClockwise';
+import { Check } from '@phosphor-icons/react/Check';
+import { CheckCircle } from '@phosphor-icons/react/CheckCircle';
+import { Copy } from '@phosphor-icons/react/Copy';
+import { EnvelopeSimple } from '@phosphor-icons/react/EnvelopeSimple';
+import { Factory } from '@phosphor-icons/react/Factory';
+import { LinkedinLogo } from '@phosphor-icons/react/LinkedinLogo';
+import { PaperPlaneTilt } from '@phosphor-icons/react/PaperPlaneTilt';
+import { Prohibit } from '@phosphor-icons/react/Prohibit';
 import { COUNTRY_META, type BattlecardDetail } from '../../api';
 
 interface OutreachComposerProps {
@@ -156,7 +154,7 @@ export const OutreachComposer = memo(function OutreachComposer({
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  const canSend = Boolean(activeMsg && !activeMsg.sent_at && ['DRAFT', 'COPIED'].includes(activeMsg.status));
+  const canSend = Boolean(activeMsg && !activeMsg.needs_review && !activeMsg.sent_at && ['DRAFT', 'COPIED'].includes(activeMsg.status));
   const isDirty = draftBody !== originalBody || (channelTab === 'EMAIL' && draftSubject !== originalSubject);
   const words = useMemo(() => countWords(draftBody), [draftBody]);
   const wordTone =
@@ -171,7 +169,7 @@ export const OutreachComposer = memo(function OutreachComposer({
           : '';
 
   async function handleCopyOnly() {
-    if (!activeMsg) return;
+    if (!activeMsg || activeMsg.needs_review) return;
     const ok = await onDispatch('COPY_ONLY', draftSubject, draftBody);
     if (ok) {
       setCopiedMorph(true);
@@ -330,6 +328,9 @@ export const OutreachComposer = memo(function OutreachComposer({
           {selectedContact
             ? `${selectedContact.full_name}${selectedContact.email ? ` <${selectedContact.email}>` : '（无邮箱）'}`
             : '待补全联系人'}
+          {selectedContact?.tenure_status === 'UNCONFIRMED' && !['WHOLESALE_CHANNEL', 'GENERIC_FALLBACK'].includes(selectedContact.seniority_role) && (
+            <span className="tag tag-ochre">任职待核实</span>
+          )}
         </span>
       </div>
 
@@ -385,7 +386,7 @@ export const OutreachComposer = memo(function OutreachComposer({
       <div className="composer-foot">
         {activeMsg?.fact_citations && activeMsg.fact_citations.length > 0 && (
           <div className="cites">
-            <span className="cites-label">事实引用护栏已验证</span>
+            <span className="cites-label">草稿引用</span>
             {activeMsg.fact_citations.map((cit, i) => {
               const sigIdx = cit.kind === 'SIGNAL' ? detail.signals.findIndex((s) => s.id === cit.id) : -1;
               const prefix = cit.kind === 'SIGNAL' && sigIdx >= 0 ? `[${sigIdx + 1}]` : cit.kind === 'SKU' ? '[SKU]' : `[${cit.label}]`;
@@ -404,8 +405,10 @@ export const OutreachComposer = memo(function OutreachComposer({
           </div>
         )}
 
-        {activeMsg?.validation_passed && (
-          <div className="factcheck"><i className="dot" />事实引用已核对原文，未使用未经证实的数据</div>
+        {activeMsg?.needs_review ? (
+          <p className="alert alert-ochre">引用的证据已变更或失效。请先重写草稿，再核对收件人与内容。</p>
+        ) : activeMsg?.validation_passed && (
+          <div className="factcheck"><i className="dot" />草稿已生成，请在发送前核对收件人与引用内容</div>
         )}
 
         <div className="send-row">
@@ -431,7 +434,7 @@ export const OutreachComposer = memo(function OutreachComposer({
           </button>
           <button
             type="button"
-            disabled={Boolean(busyAction) || !activeMsg}
+            disabled={Boolean(busyAction) || !activeMsg || activeMsg.needs_review}
             onClick={() => void handleCopyOnly()}
             className="icon-btn"
             title="仅复制 (C)"

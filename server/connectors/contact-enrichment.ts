@@ -930,23 +930,27 @@ export function evaluateExecutiveTenureFromHits(
     .filter((t) => t.length >= 2);
   if (nameTokens.length < 2) return { status: 'UNCONFIRMED', evidence: '' };
 
+  const namePattern = new RegExp(`\\b${nameTokens.join('[^a-z0-9]+')}\\b`, 'i');
   const cleanBrand = brandName.trim().toLowerCase();
+  if (!cleanBrand) return { status: 'UNCONFIRMED', evidence: '' };
   const brandStem = cleanBrand.replace(/[^a-z0-9]/g, '');
   const domStem = (domain || '').replace(/^www\./i, '').split('.')[0]?.toLowerCase().replace(/[^a-z0-9]/g, '') || '';
 
   const escapedBrand = cleanBrand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const currentRole = new RegExp(`(?:\\bat|@)\\s+${escapedBrand}\\b|\\b${escapedBrand}\\b[^.\\n]{0,35}\\b(?:present|current)\\b`, 'i');
   const departedRe = new RegExp(
-    `\\b(?:former|formerly|ex[-\\s]|previously|past|departed)\\b[^.\\n]{0,45}\\b${escapedBrand}\\b|\\b${escapedBrand}\\b[^.\\n]{0,25}\\(20\\d{2}\\s*[-–—]\\s*20(?:1\\d|2[0-6])\\)`,
+    `\\b(?:former|formerly|ex[-\\s]|previously|past|departed)\\b[^.\\n]{0,45}\\b${escapedBrand}\\b|\\b${escapedBrand}\\b[^.\\n]{0,25}\\(20\\d{2}\\s*[-–—]\\s*20\\d{2}\\)`,
     'i',
   );
 
+  const role = /\b(?:procurement|purchasing|sourcing|buyer|supply chain|operations|founder|owner|director|manager|head of|president|vp|ceo|coo|product development|packaging)\b/i;
   // Scan ALL matching hits for departure evidence BEFORE returning ACTIVE_CONFIRMED
   let firstActiveEvidence = '';
   for (const h of hits) {
     const text = `${h.title} ${h.content}`;
     const lower = text.toLowerCase();
     const compact = lower.replace(/[^a-z0-9]/g, '');
-    const nameMatched = nameTokens.every((t) => lower.includes(t));
+    const nameMatched = namePattern.test(text);
     const brandMatched =
       (brandStem.length >= 4 && compact.includes(brandStem)) ||
       (domStem.length >= 4 && compact.includes(domStem));
@@ -955,7 +959,7 @@ export function evaluateExecutiveTenureFromHits(
     if (departedRe.test(text)) {
       return { status: 'LIKELY_DEPARTED', evidence: h.title.slice(0, 120) };
     }
-    if (!firstActiveEvidence) {
+    if (!firstActiveEvidence && role.test(text) && currentRole.test(text)) {
       firstActiveEvidence = h.title.slice(0, 120);
     }
   }

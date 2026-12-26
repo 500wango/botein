@@ -787,6 +787,30 @@ const SELF_MANUFACTURER_RULES: SelfManufacturerRule[] = [
   },
 ];
 
+// A supplier advertising its capabilities is not a buyer. Require the request and target product in one sentence.
+export function extractSourcingRequest(text: string, url: string, domain: string) {
+  if (!domain || !/^https?:\/\//i.test(url) || normalizeDomain(url) !== domain) return null;
+  const page = new URL(url);
+  if (/\/(?:blogs?|news|careers?|jobs?|reviews?|testimonials?|archive)\b/i.test(page.pathname)) return null;
+  if (/\b(?:rfq|rfp|tender|bids?|applications?|submissions?)\s+(?:(?:are|is|has|have|now)\s+)*(?:closed|expired|ended|awarded)\b/i.test(text)) return null;
+  for (const line of text.split(/[.!?;\n]+/)) {
+    const quote = line.trim().replace(/\s+/g, ' ');
+    if (quote.length > 300 || !/^we(?:'re|’re| are)? (?:currently |actively |now )?(?:seek(?:ing)?|look(?:ing)? for|need|invite|request(?:ing)?|accepting)\b/i.test(quote)) continue;
+    if (/\b(?:not|no longer|closed|expired|hiring|recruiting|jobs?|manager|director|specialist|engineer|analyst|orders?|deadline|until|before|20\d\d|you|brands?|buyers?|distributors?|resellers?|customers?|raw materials?|packaging|machinery|equipment)\b/i.test(quote)) continue;
+    if (!/\b(?:manufacturers?|manufacturing partners?|suppliers?|co-?packers?|OEM|ODM|quotes?|quotations?|bids?|proposals?)\b/i.test(quote)) continue;
+    if (!detectCategoriesFromText(quote).length) continue;
+    const sourceUrl = page.origin + page.pathname;
+    return {
+      signalType: 'SOURCING_REQUEST', trustTier: 'STRUCTURED_FACT' as const, severityScore: 25, snapshot: true,
+      headline: `官网公开征集供应商或报价：${quote.slice(0, 150)}`,
+      summary: '官网出现明确的家清产品寻源表述，采购规模、截止时间及是否仍接受报价需联系确认。',
+      sourceConnectorType: 'OFFICIAL_WEBSITE', sourceUrl, verbatimQuotes: [{ quote, url: sourceUrl }],
+      dedupKey: 'website-sourcing',
+    };
+  }
+  return null;
+}
+
 export function detectSelfManufacturer(
   brandName: string,
   domain?: string,
@@ -807,6 +831,7 @@ export function detectSelfManufacturer(
   if (pageText) {
     // Ignore explicit outsourcing/negation/testing/fulfillment-warehouse statements so asset-light brands aren't falsely flagged
     const cleaned = pageText
+      .replace(/\bwe(?:'re|’re| are)?\s+(?:(?:actively|currently|now)\s+)?(?:seek(?:ing)?|looking for|need)\s+(?:an?\s+)?(?:private[- ]label|oem\/?odm)\s+manufacturers?\b/gi, ' ')
       .replace(/\b(?:we\s+(?:do\s+not|don'?t)\s+(?:own|operate)\s+(?:any\s+)?(?:factories|manufacturing\s+(?:plants?|facilities))|no\s+own\s+(?:factory|manufacturing)|keine\s+eigene\s+(?:produktion|fabrik)|notre\s+partenaire\s+industriel)\b/gi, ' ')
       .replace(/\b(third[- ]party\s+(?:testing|lab|facilities|manufactur(?:er|ing))|manufacturing\s+partners?|contract\s+manufacturers?\s+we\s+partner|partner\s+factories|co-?manufacturers?\s+we\s+work\s+with)\b/gi, ' ')
       .replace(/\b(?:left|leaves|leaving|ship(?:s|ped)?\s+from)\s+our\s+(?:warehouse|fulfillment\s+)?facility\b/gi, ' ')
@@ -1490,7 +1515,9 @@ async function linkCustomsByTrgm(
     .map((r) => r.id);
 
   if (matchedIds.length > 0) {
-    await pool.query('UPDATE customs_shipments SET brand_id = $1 WHERE id = ANY($2::uuid[])', [brandId, matchedIds]);
+    await pool.query(`UPDATE customs_shipments SET brand_id = $1,
+      evidence_state = CASE WHEN evidence_state = 'REPORTED' THEN evidence_state ELSE 'LEGACY_MATCH' END
+      WHERE id = ANY($2::uuid[]) AND brand_id IS NULL`, [brandId, matchedIds]);
   }
 }
 
@@ -1573,8 +1600,10 @@ export async function upsertSignal(
 ): Promise<string> {
   // When an explicit dedupKey is provided, deduplicate across connectors so the exact same fact (e.g. shelf SKU,
   // stockout, country rank, SEC Form D) never generates duplicate signals when probed from multiple sources.
+  // One country snapshot keeps its original key even when it crosses rank 50.
+  const fingerprintType = sig.signalType === 'LOCAL_MARKET_PRESENCE' ? 'LOCAL_MARKET_TOP_50' : sig.signalType;
   const fingerprintInput = sig.dedupKey
-    ? `${brandId}:${sig.signalType}:${sig.dedupKey}`
+    ? `${brandId}:${fingerprintType}:${sig.dedupKey}`
     : `${brandId}:${sig.signalType}:${sig.sourceConnectorType}:${sig.headline}`;
   const fingerprint = createHash('sha256').update(fingerprintInput).digest('hex');
 
@@ -1584,6 +1613,8 @@ export async function upsertSignal(
       severity_score, sample_size, headline, summary, verbatim_quotes, source_connector_type, source_url, observed_at
     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,NOW())
     ON CONFLICT (workspace_id, fingerprint) DO UPDATE SET
+      signal_type = EXCLUDED.signal_type,
+      trust_tier = CASE WHEN $14 THEN EXCLUDED.trust_tier ELSE commercial_signals.trust_tier END,
       severity_score = CASE WHEN $14 THEN EXCLUDED.severity_score ELSE GREATEST(commercial_signals.severity_score, EXCLUDED.severity_score) END,
       sample_size = CASE WHEN $14 THEN EXCLUDED.sample_size ELSE GREATEST(commercial_signals.sample_size, EXCLUDED.sample_size) END,
       source_url = CASE WHEN $14 THEN EXCLUDED.source_url ELSE commercial_signals.source_url END,
